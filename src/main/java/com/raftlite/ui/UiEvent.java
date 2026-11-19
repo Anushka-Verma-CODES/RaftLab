@@ -12,11 +12,14 @@ record UiEvent(Kind kind, int from, int to) {
     enum Kind {
         HEARTBEAT,
         VOTE_REQUEST,
+        PRE_VOTE_REQUEST,
         VOTE_GRANTED,
         VOTE_REJECTED,
         MESSAGE_BLOCKED,
         ELECTION_STARTED,
         LEADER_ELECTED,
-        ELECTION_TIMEOUT
+        ELECTION_TIMEOUT,
+        LEADER_STEPPED_DOWN,
+        ENTRY_COMMITTED
     }
 }

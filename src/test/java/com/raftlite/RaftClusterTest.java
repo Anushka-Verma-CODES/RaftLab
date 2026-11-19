@@ -3,9 +3,7 @@ package com.raftlite;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
-import java.time.Duration;
 import java.util.List;
 
 import com.raftlite.monitoring.SimulationEvent;
@@ -15,19 +13,19 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Fault-tolerance scenarios on a whole 5-node cluster. */
+/** Fault-tolerance scenarios on a whole 5-node cluster, on the virtual clock. */
 class RaftClusterTest {
 
     private RaftCluster cluster;
 
     @BeforeEach
     void setUp() {
-        cluster = new RaftCluster(5);
+        cluster = new RaftCluster(5, RaftConfig.defaults(), 5);
     }
 
     @AfterEach
     void tearDown() {
-        cluster.stopHeartbeats();
+        cluster.stop();
     }
 
     private NodeState stateOf(int id) {
@@ -37,7 +35,7 @@ class RaftClusterTest {
     @Test
     void initialElectionProducesOneLeaderThatEveryoneFollows() {
 
-        cluster.electLeader(3);
+        assertTrue(cluster.electLeaderAndWait(3));
 
         assertEquals(3, cluster.getCurrentLeaderId());
         assertEquals(5, cluster.getClusterSize());
@@ -49,23 +47,38 @@ class RaftClusterTest {
     }
 
     @Test
+    void clusterElectsALeaderOnItsOwnFromTimeouts() {
+
+        assertTrue(cluster.runUntil(() -> cluster.getCurrentLeaderId() != -1, 10_000));
+    }
+
+    @Test
     void newLeaderIsElectedAfterTheLeaderCrashes() {
 
-        cluster.electLeader(1);
+        cluster.electLeaderAndWait(1);
         cluster.crashNode(1);
 
         assertEquals(-1, cluster.getCurrentLeaderId());
 
-        cluster.electLeader(2);
-
-        assertEquals(2, cluster.getCurrentLeaderId());
+        assertTrue(cluster.electLeaderAndWait(2));
         assertEquals(NodeState.FAILED, stateOf(1));
+    }
+
+    @Test
+    void timeoutElectsANewLeaderWhenTheLeaderIsCrashed() {
+
+        cluster.electLeaderAndWait(1);
+        cluster.crashNode(1);
+
+        assertTrue(cluster.runUntil(() -> cluster.getCurrentLeaderId() != -1, 10_000));
+        assertNotEquals(1, cluster.getCurrentLeaderId());
+        assertTrue(cluster.getMonitor().getStatistics().electionTimeouts() >= 1);
     }
 
     @Test
     void crashedNodeRecoversAsFollowerAndAcceptsTheCurrentLeader() {
 
-        cluster.electLeader(1);
+        cluster.electLeaderAndWait(1);
         cluster.crashNode(3);
         cluster.recoverNode(3);
 
@@ -79,7 +92,7 @@ class RaftClusterTest {
     @Test
     void minorityPartitionCannotElectALeader() {
 
-        cluster.electLeader(1);
+        cluster.electLeaderAndWait(1);
 
         // Nodes 4 and 5 are cut off from 1, 2 and 3.
         for (int inside : new int[] {4, 5}) {
@@ -88,40 +101,42 @@ class RaftClusterTest {
             }
         }
 
-        cluster.electLeader(4);
+        assertTrue(!cluster.electLeaderAndWait(4));
 
-        assertEquals(NodeState.CANDIDATE, stateOf(4));
+        cluster.runFor(10_000);
+
         assertEquals(NodeState.LEADER, stateOf(1));
+        assertTrue(stateOf(4) != NodeState.LEADER && stateOf(5) != NodeState.LEADER);
     }
 
     /**
-     * Regression test: an isolated old leader is reconnected while a newer
-     * leader exists. When its first heartbeat reveals the newer term it must
-     * stop sending heartbeats; before the fix it kept going with the new
-     * term, and the remaining followers accepted it as leader.
+     * An isolated old leader is reconnected while a newer leader exists. It
+     * must step down, and no follower may accept it as leader of the new term.
+     * Here CheckQuorum is off, so the old leader really is still LEADER when
+     * it comes back.
      */
     @Test
     void reconnectedOldLeaderDoesNotTakeOverFollowersOfTheNewTerm() {
 
-        cluster.electLeader(1);          // term 1: leader 1
+        cluster = new RaftCluster(5, RaftConfig.defaults().withCheckQuorum(false), 5);
+
+        cluster.electLeaderAndWait(1);           // term 1: leader 1
         cluster.disconnectNode(1);
-        cluster.electLeader(3);          // term 2: leader 3, node 1 still thinks it leads term 1
+        cluster.electLeaderAndWait(3);           // term 2: leader 3
         cluster.reconnectNode(1);
 
         assertEquals(NodeState.LEADER, stateOf(1));
 
-        cluster.broadcastHeartbeats();   // node 1 sends first, then node 3
+        cluster.broadcastHeartbeats();
 
         assertEquals(NodeState.FOLLOWER, stateOf(1));
         assertEquals(NodeState.LEADER, stateOf(3));
 
-        // No follower may have accepted node 1 as leader of term 2.
         List<SimulationEvent> acceptedFromOldLeader = cluster.getMonitor()
                 .getEventLogger()
                 .getEvents(SimulationEventType.HEARTBEAT_RECEIVED)
                 .stream()
-                .filter(e -> e.getTerm() == 2 &&
-                             e.getDescription().endsWith("from Node 1"))
+                .filter(e -> e.getTerm() == 2 && e.getDescription().endsWith("from Node 1"))
                 .toList();
 
         assertEquals(List.of(), acceptedFromOldLeader);
@@ -130,25 +145,6 @@ class RaftClusterTest {
             assertEquals(3, cluster.getNodeById(id).getLeaderId().orElseThrow(),
                     "node " + id + " should follow node 3");
         }
-    }
-
-    @Test
-    void timeoutElectsANewLeaderWhenTheLeaderIsCrashed() {
-
-        cluster.electLeader(1);
-        cluster.startHeartbeats();
-        cluster.crashNode(1);
-
-        // The longest election timeout is 2.5 s; allow time for a second round.
-        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
-            while (cluster.getCurrentLeaderId() == -1 ||
-                    cluster.getCurrentLeaderId() == 1) {
-                Thread.sleep(50);
-            }
-        });
-
-        assertNotEquals(1, cluster.getCurrentLeaderId());
-        assertTrue(cluster.getMonitor().getStatistics().electionTimeouts() >= 1);
     }
 
     @Test
@@ -175,7 +171,7 @@ class RaftClusterTest {
             }
         });
 
-        cluster.electLeader(2);
+        cluster.electLeaderAndWait(2);
         cluster.crashNode(4);
         cluster.recoverNode(4);
 
@@ -188,14 +184,40 @@ class RaftClusterTest {
     @Test
     void operationsOnUnknownNodesAreIgnored() {
 
-        cluster.electLeader(1);
+        cluster.electLeaderAndWait(1);
 
         cluster.crashNode(42);
         cluster.recoverNode(42);
         cluster.disconnectNodes(1, 42);
         cluster.electLeader(42);
+        cluster.expireTimer(42);
 
         assertEquals(1, cluster.getCurrentLeaderId());
         assertEquals(0, cluster.getMonitor().getStatistics().nodeFailures());
+    }
+
+    @Test
+    void sameSeedGivesTheSameHistory() {
+
+        RaftCluster a = new RaftCluster(5, RaftConfig.defaults(), 99);
+        RaftCluster b = new RaftCluster(5, RaftConfig.defaults(), 99);
+
+        a.runFor(20_000);
+        b.runFor(20_000);
+
+        assertEquals(a.getElectionManager().getLeaderHistory(), b.getElectionManager().getLeaderHistory());
+        assertEquals(a.getMonitor().getEventLogger().getEventCount(),
+                b.getMonitor().getEventLogger().getEventCount());
+    }
+
+    @Test
+    void realTimeDriverAdvancesTheClock() throws InterruptedException {
+
+        cluster.setSpeed(20);
+        cluster.start();
+        Thread.sleep(300);
+        cluster.stop();
+
+        assertTrue(cluster.now() > 1000, "virtual time " + cluster.now());
     }
 }

@@ -1,36 +1,28 @@
 package com.raftlite;
 
 /**
- * A node's answer to a VoteRequest. The term lets an out-of-date
- * candidate find out that a newer term has started.
+ * A voter's answer to a {@link VoteRequest}.
+ *
+ * @param senderId   the voter
+ * @param receiverId the candidate
+ * @param term       the voter's current term, so an out-of-date candidate
+ *                   learns that a newer term exists
+ * @param roundTerm  the term the request was for; lets the candidate ignore
+ *                   late answers from an older round
+ * @param granted    whether the vote was given
+ * @param reason     why the vote was refused, or null if it was granted
+ * @param preVote    true if this answers a pre-vote
  */
-public class VoteResponse {
+public record VoteResponse(
+        int senderId,
+        int receiverId,
+        int term,
+        int roundTerm,
+        boolean granted,
+        VoteRejectReason reason,
+        boolean preVote) implements RaftMessage {
 
-    private final int voterId;
-    private final int term;
-    private final boolean voteGranted;
-
-    public VoteResponse(int voterId, int term, boolean voteGranted) {
-        this.voterId = voterId;
-        this.term = term;
-        this.voteGranted = voteGranted;
-    }
-
-    public int getVoterId() {
-        return voterId;
-    }
-
-    public int getTerm() {
-        return term;
-    }
-
-    public boolean isVoteGranted() {
-        return voteGranted;
-    }
-
-    @Override
-    public String toString() {
-        return "VoteResponse{voter=" + voterId + ", term=" + term +
-                ", granted=" + voteGranted + '}';
+    public int voterId() {
+        return senderId;
     }
 }

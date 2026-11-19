@@ -11,6 +11,7 @@ import java.util.List;
 public class Main {
 
     private static final int CLUSTER_SIZE = 5;
+    private static final long SEED = 42;
 
     /**
      * Runs the demo scenario and stores the run in a SQLite database.
@@ -18,8 +19,7 @@ public class Main {
      * @param args optional: path of the database file
      *             (default {@value DatabaseManager#DEFAULT_DATABASE_FILE})
      */
-    public static void main(String[] args)
-            throws InterruptedException {
+    public static void main(String[] args) {
 
         String databaseFile = args.length > 0
                 ? args[0]
@@ -83,20 +83,18 @@ public class Main {
     }
 
     /** The fault-tolerance scenario. Returns the cluster so its results can be saved. */
-    private static RaftCluster runScenario()
-            throws InterruptedException {
+    private static RaftCluster runScenario() {
 
-        RaftCluster cluster = new RaftCluster(CLUSTER_SIZE);
+        // Fixed seed: the virtual clock makes every run with this seed identical.
+        RaftCluster cluster = new RaftCluster(CLUSTER_SIZE, RaftConfig.defaults(), SEED);
 
         try {
 
             System.out.println("\n===== INITIAL LEADER ELECTION =====");
 
-            cluster.electLeader(3);
+            cluster.electLeaderAndWait(3);
 
-            cluster.startHeartbeats();
-
-            Thread.sleep(1000);
+            cluster.runFor(1000);
 
             cluster.displayClusterStatus();
 
@@ -107,7 +105,7 @@ public class Main {
 
             cluster.crashNode(2);
 
-            Thread.sleep(1000);
+            cluster.runFor(1000);
 
             cluster.displayClusterStatus();
 
@@ -118,7 +116,7 @@ public class Main {
 
             cluster.recoverNode(2);
 
-            Thread.sleep(1000);
+            cluster.runFor(1000);
 
             cluster.displayClusterStatus();
 
@@ -129,7 +127,7 @@ public class Main {
 
             cluster.disconnectNodes(1, 3);
 
-            Thread.sleep(3500);
+            cluster.runFor(3500);
 
             cluster.displayClusterStatus();
 
@@ -140,7 +138,7 @@ public class Main {
 
             cluster.reconnectNodes(1, 3);
 
-            Thread.sleep(1500);
+            cluster.runFor(1500);
 
             cluster.displayClusterStatus();
 
@@ -159,7 +157,7 @@ public class Main {
 
                 cluster.crashNode(currentLeader);
 
-                Thread.sleep(3500);
+                cluster.runFor(3500);
 
                 cluster.displayClusterStatus();
 
@@ -181,7 +179,7 @@ public class Main {
 
                 cluster.disconnectNode(isolatedLeader);
 
-                Thread.sleep(3500);
+                cluster.runFor(3500);
 
                 System.out.println(
                         "Status while Node " + isolatedLeader +
@@ -191,18 +189,69 @@ public class Main {
 
                 cluster.reconnectNode(isolatedLeader);
 
-                Thread.sleep(1000);
+                cluster.runFor(1000);
 
                 cluster.displayClusterStatus();
             }
+
+            // TEST 7: Replicate client commands.
+
+            System.out.println("\n===== TEST 7: REPLICATE CLIENT COMMANDS =====");
+
+            cluster.runUntil(() -> cluster.getCurrentLeaderId() != -1, 10_000);
+
+            for (String command : new String[] {"x = 1", "y = 2", "x = x + y"}) {
+                System.out.println("Submitted \"" + command + "\" at index " +
+                        cluster.submitCommand(command));
+            }
+
+            cluster.runFor(1000);
+
+            for (RaftNode node : cluster.getNodes()) {
+                System.out.println("Node " + node.getNodeId() + " applied " + node.getAppliedCommands());
+            }
+
+            // TEST 8: Partial partition (the 2020 Cloudflare etcd outage):
+            // one follower loses its link to the leader but still reaches the
+            // others. Pre-Vote and leader stickiness keep the leader in place.
+
+            System.out.println("\n===== TEST 8: PARTIAL PARTITION =====");
+
+            int leader = cluster.getCurrentLeaderId();
+            int follower = leader == 1 ? 2 : 1;
+            int termBefore = cluster.getNodeById(leader).getCurrentTerm();
+
+            cluster.disconnectNodes(leader, follower);
+            cluster.runFor(6000);
+
+            System.out.println("Leader " + leader + " cut off from Node " + follower +
+                    " for 6 s: leader now Node " + cluster.getCurrentLeaderId() +
+                    ", term " + termBefore + " -> " +
+                    cluster.getNodeById(cluster.getCurrentLeaderId()).getCurrentTerm());
+
+            cluster.reconnectNodes(leader, follower);
+            cluster.runFor(1000);
+
+            // TEST 9: Leadership transfer.
+
+            System.out.println("\n===== TEST 9: LEADERSHIP TRANSFER =====");
+
+            int from = cluster.getCurrentLeaderId();
+            int to = from == 5 ? 4 : 5;
+
+            System.out.println("Transfer from Node " + from + " to Node " + to + " started: " +
+                    cluster.transferLeadership(to));
+
+            cluster.runFor(1000);
+            cluster.displayClusterStatus();
 
             System.out.println("\n===== LEADER OF EACH TERM =====");
 
             ElectionManager elections = cluster.getElectionManager();
 
-            elections.getLeaderHistory().forEach((term, leader) ->
+            elections.getLeaderHistory().forEach((term, termLeader) ->
                     System.out.println(
-                            "Term " + term + " -> Node " + leader));
+                            "Term " + term + " -> Node " + termLeader));
 
             System.out.println(
                     "Total election attempts: " +

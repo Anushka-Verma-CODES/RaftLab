@@ -199,10 +199,10 @@ class SimulationRepositoryTest {
     @Test
     void realSimulationIsStoredAndMatchesTheMonitor() {
 
-        RaftCluster cluster = new RaftCluster(5);
-        cluster.electLeader(2);
+        RaftCluster cluster = new RaftCluster(5, com.raftlite.RaftConfig.defaults(), 13);
+        cluster.electLeaderAndWait(2);
         cluster.crashNode(2);
-        cluster.electLeader(4);
+        cluster.electLeaderAndWait(4);
 
         long runId = repository.startRun(cluster.getClusterSize(), "integration");
 
