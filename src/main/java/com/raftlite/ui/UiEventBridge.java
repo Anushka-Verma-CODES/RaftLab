@@ -2,6 +2,7 @@ package com.raftlite.ui;
 
 import com.raftlite.ElectionListener;
 import com.raftlite.SimulationListener;
+import com.raftlite.VoteRejectReason;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -48,6 +49,28 @@ final class UiEventBridge implements SimulationListener, ElectionListener {
     public void onVoteResponded(int voterId, int candidateId, int term, boolean granted) {
         add(granted ? UiEvent.Kind.VOTE_GRANTED : UiEvent.Kind.VOTE_REJECTED,
                 voterId, candidateId);
+    }
+
+    @Override
+    public void onPreVoteRequested(int candidateId, int voterId, int proposedTerm) {
+        add(UiEvent.Kind.PRE_VOTE_REQUEST, candidateId, voterId);
+    }
+
+    @Override
+    public void onPreVoteResponded(int voterId, int candidateId, int proposedTerm,
+                                   boolean granted, VoteRejectReason reason) {
+        add(granted ? UiEvent.Kind.VOTE_GRANTED : UiEvent.Kind.VOTE_REJECTED,
+                voterId, candidateId);
+    }
+
+    @Override
+    public void onLeaderSteppedDown(int leaderId, int term, String reason) {
+        add(UiEvent.Kind.LEADER_STEPPED_DOWN, leaderId, leaderId);
+    }
+
+    @Override
+    public void onEntryCommitted(int leaderId, int index, int term, String command) {
+        add(UiEvent.Kind.ENTRY_COMMITTED, leaderId, leaderId);
     }
 
     @Override

@@ -31,8 +31,10 @@ import javafx.util.Duration;
  *
  * Node colour shows the state, the arc around a follower shows how much of
  * its election timeout has elapsed, and dots moving along the links are
- * heartbeats (green), vote requests (amber), granted votes (blue), rejected
- * votes (purple) and blocked messages (red, stopping halfway).
+ * AppendEntries/heartbeats (green), pre-vote requests (pale amber), vote
+ * requests (amber), granted votes (blue), rejected votes (purple) and blocked
+ * messages (red, stopping halfway). A blue pulse on the leader marks a
+ * committed entry; a red pulse marks a leader stepping down.
  */
 final class ClusterView extends Pane {
 
@@ -43,6 +45,7 @@ final class ClusterView extends Pane {
 
     private static final Color HEARTBEAT = Color.web("#22c55e");
     private static final Color VOTE_REQUEST = Color.web("#f59e0b");
+    static final Color PRE_VOTE_REQUEST = Color.web("#fcd34d");
     private static final Color VOTE_GRANTED = Color.web("#2563eb");
     private static final Color VOTE_REJECTED = Color.web("#9333ea");
     private static final Color BLOCKED = Color.web("#dc2626");
@@ -185,7 +188,7 @@ final class ClusterView extends Pane {
             return;
         }
 
-        long now = System.currentTimeMillis();
+        long now = cluster.now();
 
         for (RaftNode node : cluster.getNodes()) {
             graphics.get(node.getNodeId()).update(node, node.getNodeId() == selectedNodeId, now);
@@ -222,12 +225,15 @@ final class ClusterView extends Pane {
         switch (event.kind()) {
             case HEARTBEAT -> sendDot(event, HEARTBEAT, 0, 4, false);
             case VOTE_REQUEST -> sendDot(event, VOTE_REQUEST, 0, 6, false);
+            case PRE_VOTE_REQUEST -> sendDot(event, PRE_VOTE_REQUEST, 0, 5, false);
             case VOTE_GRANTED -> sendDot(event, VOTE_GRANTED, MESSAGE_MILLIS, 6, false);
             case VOTE_REJECTED -> sendDot(event, VOTE_REJECTED, MESSAGE_MILLIS, 6, false);
             case MESSAGE_BLOCKED -> sendDot(event, BLOCKED, 0, 5, true);
             case ELECTION_STARTED -> pulse(event.from(), CANDIDATE, 0);
             case ELECTION_TIMEOUT -> pulse(event.from(), Color.web("#fb923c"), 0);
             case LEADER_ELECTED -> pulse(event.from(), LEADER, 2 * MESSAGE_MILLIS);
+            case LEADER_STEPPED_DOWN -> pulse(event.from(), FAILED, 0);
+            case ENTRY_COMMITTED -> pulse(event.from(), Color.web("#0ea5e9"), 0);
         }
     }
 
@@ -388,11 +394,18 @@ final class ClusterView extends Pane {
             body.setStroke(selected ? Color.web("#1e3a8a") : Color.WHITE);
             body.setStrokeWidth(selected ? 5 : 3);
 
-            state.setText(nodeState == NodeState.LEADER ? "★ LEADER" : nodeState.name());
+            if (nodeState == NodeState.LEADER) {
+                state.setText(node.isTransferringLeadership() ? "★ HANDING OVER" : "★ LEADER");
+            } else if (node.isPreCandidate()) {
+                state.setText("PRE-VOTE");
+            } else {
+                state.setText(nodeState.name());
+            }
 
             Integer votedFor = node.getVotedFor();
             detail.setText("term " + node.getCurrentTerm() +
-                    "  ·  vote " + (votedFor == null ? "–" : votedFor));
+                    "  ·  vote " + (votedFor == null ? "–" : votedFor) +
+                    "  ·  log " + node.getLastLogIndex() + " / commit " + node.getCommitIndex());
 
             boolean waiting = timersVisible &&
                     (nodeState == NodeState.FOLLOWER || nodeState == NodeState.CANDIDATE);
@@ -400,8 +413,7 @@ final class ClusterView extends Pane {
             timer.setVisible(waiting);
 
             if (waiting) {
-                double fraction = Math.min(1.0,
-                        (now - node.getLastHeartbeatTime()) / (double) node.getElectionTimeout());
+                double fraction = node.getElectionTimerProgress();
                 timer.setLength(-360 * fraction);
                 timer.setStroke(fraction > 0.75 ? Color.web("#f97316") : Color.web("#94a3b8"));
             }

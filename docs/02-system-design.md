@@ -6,16 +6,23 @@ RaftLite is a layered, single-process Java application. The simulation core neve
 depends on monitoring or storage. It only notifies *listeners*, which keeps each
 module independent and testable.
 
+Everything in the core runs on a **virtual clock** (`SimulationClock`). Messages,
+election timers and heartbeat timers are events in one time-ordered queue. Tests
+and the console demo advance the clock directly (`runFor`), and the dashboard
+advances it in step with real time. A run with the same seed always produces the
+same history.
+
 ```mermaid
 flowchart TB
     Main["Main<br/>(console demo)"]
     UI["DashboardApp<br/>(JavaFX)"]
 
     subgraph Core["Simulation core: com.raftlite"]
-        Cluster["RaftCluster<br/>fault-injection API, schedulers"]
-        EM["ElectionManager<br/>elections, majority, leader history"]
-        Net["NetworkSimulator<br/>message delivery, links"]
-        Node["RaftNode × N<br/>state, term, vote"]
+        Cluster["RaftCluster<br/>fault injection, clock driver"]
+        Clock["SimulationClock<br/>virtual time, seeded random"]
+        EM["ElectionManager<br/>event hub, leader history, safety auditor"]
+        Net["NetworkSimulator<br/>delayed delivery, link faults, loss"]
+        Node["RaftNode × N<br/>elections, log, commit"]
     end
 
     subgraph Mon["Monitoring: com.raftlite.monitoring"]
@@ -31,11 +38,13 @@ flowchart TB
     end
 
     Main --> Cluster
-    Cluster --> EM
+    Cluster --> Clock
     Cluster --> Net
-    EM --> Net
+    Net --> Clock
     Net --> Node
-    EM --> Node
+    Node --> Clock
+    Node -- "send" --> Net
+    Node -- "report events" --> EM
     EM -. ElectionListener .-> SM
     Net -. SimulationListener .-> SM
     Cluster -. timeouts, crashes .-> SM
@@ -51,9 +60,9 @@ flowchart TB
 
 | Layer | Responsibility |
 |-------|----------------|
-| `Main` | Runs a scripted fault scenario, then stores and prints the run. |
-| `ui` (JavaFX) | Interactive dashboard: draws and animates the cluster, injects faults, shows logs, charts and stored runs. |
-| Simulation core | Implements the Raft election rules and the simulated network. |
+| `Main` | Runs a scripted fault scenario on a fixed seed, then stores and prints the run. |
+| `ui` (JavaFX) | Interactive dashboard: draws and animates the cluster, injects faults, submits commands, shows logs, charts and stored runs. |
+| Simulation core | Raft leader election and log replication, with Pre-Vote, CheckQuorum, leader stickiness and leadership transfer, over an asynchronous simulated network. |
 | Monitoring | Turns listener callbacks into an event log and statistics. |
 | Persistence | Stores runs in SQLite through JDBC and reads them back. |
 
@@ -61,13 +70,18 @@ flowchart TB
 
 | Class | Role |
 |-------|------|
-| `RaftNode` | One server. Holds `state`, `currentTerm`, `votedFor`, `leaderId`, the set of votes received and a randomized election timeout (1500 to 2500 ms). Applies the Raft rules: one vote per term, reject stale terms, step down on a higher term. |
-| `ElectionManager` | Runs one election: the candidate starts a term, requests votes from every other node and becomes leader only with `⌊N/2⌋ + 1` votes. Records the leader of every term and throws `ElectionSafetyException` if a second leader is recorded for a term. |
-| `NetworkSimulator` | Delivers `RaftMessage`s (VOTE_REQUEST, VOTE_RESPONSE, HEARTBEAT). Blocks messages to or from failed nodes and over cut links. A heartbeat reply carries the follower's term so a stale leader steps down. |
-| `RaftCluster` | Creates the nodes, network and election manager; runs the heartbeat scheduler (every 500 ms) and the timeout checker (every 100 ms); offers `crashNode`, `recoverNode`, `disconnectNodes`, `disconnectNode`, `reconnect…`, `electLeader`. |
-| `SimulationMonitor` | Implements both listener interfaces and feeds `EventLogger` and `StatisticsTracker`. |
+| `SimulationClock` | Discrete-event scheduler: a priority queue of timed actions, cancellable timers, `runFor`, `runUntil`, and one seeded `Random` for every random choice. |
+| `RaftConfig` | Timing (latency, heartbeat, election timeout), message loss rate, and switches for Pre-Vote, CheckQuorum and stickiness. `classic()` turns all three off. |
+| `RaftNode` | One server. Persistent state: `currentTerm`, `votedFor`, `RaftLog`. Volatile state: role, leader, `commitIndex`, state machine. Leader state: `nextIndex`, `matchIndex`, last ack per follower. It is event driven and runs its own timers and elections. |
+| `RaftLog`, `LogEntry` | The replicated log (1-based, entry 0 has term 0), conflict-aware append, and the "at least as up to date" comparison. |
+| `ElectionTally` | Counts one pre-vote or election round. It is WON at a majority of yes votes, LOST once a majority is impossible, and PENDING otherwise. |
+| Messages | `VoteRequest`/`VoteResponse` (with a `preVote` flag, a `transfer` flag and a `VoteRejectReason`), `AppendEntries`/`AppendEntriesResponse` (with a fast-backtracking `conflictIndex`), and `TimeoutNow`. All implement the sealed interface `RaftMessage`. |
+| `NetworkSimulator` | Delivers each message after a random 10–40 ms delay. It drops messages from or to crashed nodes, over cut links, over one-way blocked directions, or at random (`lossRate`). Faults are re-checked on arrival, so a cut while a message is in flight drops it. |
+| `ElectionManager` | Receives reports from nodes and forwards them to `ElectionListener`s. It keeps the leader of every term, and it checks four safety properties, throwing `SafetyViolationException` if one breaks: Election Safety, one vote per term, Leader Completeness and State Machine Safety. |
+| `RaftCluster` | Creates everything and is the single lock around the simulation. It offers the real-time driver (`start`/`stop`/`setSpeed`), `runFor`, faults (`crashNode`, `disconnect…`, `blockDirection`), `electLeader` (forced), `expireTimer` (normal timeout), `submitCommand` and `transferLeadership`. |
+| `SimulationMonitor` | Implements both listener interfaces and feeds `EventLogger` and `StatisticsTracker`. It also logs refused votes with their reason. |
 | `EventLogger` | Thread-safe, chronological list of immutable `SimulationEvent`s with filters by type and node. |
-| `StatisticsTracker` | Thread-safe counters and election-duration figures, exposed as an immutable `SimulationStatistics` record. |
+| `StatisticsTracker` | Thread-safe counters and election-duration figures. Committed entries and rejection reasons are kept in memory only. |
 | `DatabaseManager` | Opens or creates the SQLite file, enables foreign keys and applies `schema.sql`. |
 | `SimulationRepository` | DAO: creates runs, saves results in one transaction, and queries runs, events, leaders and statistics. |
 
@@ -76,143 +90,193 @@ flowchart TB
 ```mermaid
 classDiagram
     class RaftCluster {
-        -List~RaftNode~ nodes
+        -SimulationClock clock
         -NetworkSimulator network
         -ElectionManager electionManager
         -SimulationMonitor monitor
+        +runFor(long)
+        +start() / stop()
         +electLeader(int)
-        +startHeartbeats()
-        +stopHeartbeats()
+        +electLeaderAndWait(int) boolean
+        +expireTimer(int)
+        +submitCommand(String) int
+        +transferLeadership(int) boolean
         +crashNode(int)
-        +recoverNode(int)
         +disconnectNodes(int,int)
-        +disconnectNode(int)
-        +getCurrentLeaderId() int
+        +blockDirection(int,int)
     }
     class RaftNode {
-        -int nodeId
-        -NodeState state
         -int currentTerm
         -Integer votedFor
-        -Set~Integer~ votesGranted
-        +startElection() int
+        -RaftLog log
+        -int commitIndex
+        -Map nextIndex, matchIndex
+        +receive(RaftMessage) RaftMessage
         +handleVoteRequest(VoteRequest) VoteResponse
-        +handleVoteResponse(VoteResponse)
-        +becomeLeader(int) boolean
-        +receiveHeartbeat(int,int) boolean
-        +fail()
-        +recover()
+        +handleAppendEntries(AppendEntries) AppendEntriesResponse
+        +startElection() int
+        +submit(String) int
+        +transferLeadership(int) boolean
+        +fail() / recover()
+    }
+    class RaftLog {
+        +append(int,String) LogEntry
+        +storeFromLeader(List)
+        +otherIsUpToDate(int,int) boolean
+    }
+    class ElectionTally {
+        +record(int,boolean,VoteRejectReason) Outcome
     }
     class ElectionManager {
-        -Map~Integer,Integer~ leaderByTerm
-        +runElection(int) boolean
         +majorityOf(int)$ int
         +getLeaderHistory() Map
+        ~voteCast(term,voter,candidate)
+        ~leaderElected(node,term,...)
+        ~entryApplied(node,entry)
     }
     class NetworkSimulator {
-        -Set~String~ disconnectedLinks
-        +sendMessage(RaftMessage) boolean
-        +requestVote(int,int,int) boolean
+        +send(RaftMessage) boolean
         +disconnectNodes(int,int)
-        +reconnectNodes(int,int)
+        +blockDirection(int,int)
     }
-    class SimulationMonitor
-    class ElectionListener {
+    class SimulationClock {
+        +schedule(long,Runnable) Timer
+        +runFor(long)
+        +runUntil(condition,long) boolean
+    }
+    class RaftMessage {
+        <<sealed interface>>
+    }
+    class NodeEnvironment {
         <<interface>>
     }
-    class SimulationListener {
-        <<interface>>
-    }
-    class SimulationRepository {
-        +startRun(int,String) long
-        +saveRunResults(long,List,Map,SimulationStatistics)
-        +findEvents(long) List
-        +findLeaderHistory(long) Map
-        +findStatistics(long) Optional
-    }
-    class DatabaseManager
 
+    RaftCluster ..|> NodeEnvironment
     RaftCluster "1" *-- "N" RaftNode
     RaftCluster *-- NetworkSimulator
     RaftCluster *-- ElectionManager
-    RaftCluster *-- SimulationMonitor
-    ElectionManager --> NetworkSimulator
+    RaftCluster *-- SimulationClock
+    RaftNode *-- RaftLog
+    RaftNode --> ElectionTally
+    RaftNode --> NodeEnvironment
     NetworkSimulator --> RaftNode
-    SimulationMonitor ..|> ElectionListener
-    SimulationMonitor ..|> SimulationListener
-    SimulationMonitor *-- EventLogger
-    SimulationMonitor *-- StatisticsTracker
-    SimulationRepository --> DatabaseManager
+    NetworkSimulator --> SimulationClock
+    RaftMessage <|.. VoteRequest
+    RaftMessage <|.. VoteResponse
+    RaftMessage <|.. AppendEntries
+    RaftMessage <|.. AppendEntriesResponse
+    RaftMessage <|.. TimeoutNow
 ```
 
 ## 2.4 Node state machine
 
+A *pre-candidate* is a follower that is running a Pre-Vote round. Its term and
+vote do not change until a majority says it would vote for it.
+
 ```mermaid
 stateDiagram-v2
     [*] --> FOLLOWER
-    FOLLOWER --> CANDIDATE: election timeout
-    CANDIDATE --> CANDIDATE: timeout, no majority (new term)
+    FOLLOWER --> PRE_CANDIDATE: election timeout (term unchanged)
+    PRE_CANDIDATE --> FOLLOWER: pre-vote lost / AppendEntries / higher term
+    PRE_CANDIDATE --> CANDIDATE: pre-vote majority (term+1)
+    FOLLOWER --> CANDIDATE: TimeoutNow or forced election
+    CANDIDATE --> PRE_CANDIDATE: timeout, split vote
     CANDIDATE --> LEADER: majority of votes
-    CANDIDATE --> FOLLOWER: heartbeat of same term / higher term seen
+    CANDIDATE --> FOLLOWER: AppendEntries of same term / higher term
     LEADER --> FOLLOWER: higher term seen
+    LEADER --> FOLLOWER: CheckQuorum: no majority heard for one election timeout
     FOLLOWER --> FAILED: crash
     CANDIDATE --> FAILED: crash
     LEADER --> FAILED: crash
-    FAILED --> FOLLOWER: recover (term kept)
+    FAILED --> FOLLOWER: recover (term, vote, log kept)
 ```
 
-## 2.5 Election sequence
+## 2.5 Election and replication sequence
 
 ```mermaid
 sequenceDiagram
-    participant T as Timeout checker
-    participant C as Candidate (RaftNode)
-    participant EM as ElectionManager
+    participant C as Candidate
     participant N as NetworkSimulator
-    participant F as Other node
-    participant M as SimulationMonitor
+    participant F as Follower
+    participant EM as ElectionManager
 
-    T->>EM: runElection(candidateId)
-    EM->>C: startElection() → term+1, vote for self
-    EM-->>M: onElectionStarted
-    loop every other node
-        EM->>N: requestVote(candidate, node, term)
-        N->>F: handleVoteRequest
-        F-->>N: VoteResponse(granted?)
-        N->>C: handleVoteResponse
-    end
-    alt votes ≥ majority
-        EM->>C: becomeLeader(term)
-        EM-->>M: onLeaderElected
-        EM->>N: heartbeats to all followers
-    else
-        EM-->>M: onElectionFailed
+    Note over C: election timer fires
+    C->>N: VoteRequest(preVote, term+1, lastLog)
+    N-->>F: delivered after 10–40 ms
+    F->>N: VoteResponse(granted or reason), no state change
+    N-->>C: delivered
+    Note over C: pre-vote majority
+    C->>C: term+1, vote for self
+    C->>EM: electionStarted
+    C->>N: VoteRequest(term, lastLog)
+    F->>F: check term, stickiness, one vote per term, log up to date
+    F->>N: VoteResponse
+    N-->>C: delivered
+    C->>EM: leaderElected (audited)
+    C->>C: append no-op entry
+    loop every 150 ms
+        C->>N: AppendEntries(prev, entries, commit)
+        F->>N: AppendEntriesResponse(success, matchIndex or conflictIndex)
+        Note over C: commit index N once a majority has N and log[N] is from the current term
     end
 ```
 
 ## 2.6 Concurrency model
 
-- Two single-thread schedulers in `RaftCluster`: heartbeats every 500 ms and a
-  timeout check every 100 ms. The demo's main thread injects faults at the same time.
-- `RaftNode` methods are `synchronized`, so each node's state changes atomically.
-- `ElectionManager.runElection` and `RaftCluster.electLeader` are `synchronized`, so
-  only one election runs at a time.
+- All protocol code runs inside clock events, so it executes on **one thread at a
+  time**. `RaftCluster` holds its own lock while it advances the clock and in
+  every public method. User actions and the real-time driver therefore never
+  change the simulation at the same time.
+- The dashboard's driver is one daemon thread (`raft-clock`). Every 20 ms it
+  advances virtual time by the elapsed real time × speed. If a safety check
+  fails, the driver stops and the dashboard shows the violation.
+- `RaftNode` getters are `synchronized`, so the JavaFX thread can read node
+  state safely while the clock runs.
 - Listener lists and the event log use `CopyOnWriteArrayList`; statistics use
-  atomic counters. Monitoring can therefore be called from any thread.
-- The JavaFX dashboard never touches its controls from simulator threads.
+  atomic counters.
+- The JavaFX dashboard never touches its controls from the clock thread.
   `UiEventBridge` (a listener) puts events in a `ConcurrentLinkedQueue`, and a
   100 ms `Timeline` on the JavaFX thread drains the queue and redraws.
-- Database writes happen **once, at the end of a run**, from the main thread. The
-  heartbeat threads are never slowed by I/O.
+- Database writes happen **once, at the end of a run**.
 
 ## 2.7 Design decisions
 
 | Decision | Reason |
 |----------|--------|
+| Virtual clock instead of threads and sleeps | Messages overlap and race as on a real network, but every run is reproducible from its seed and tests can simulate minutes in milliseconds. Before this change every message was delivered instantly, so split votes could not happen. |
+| Timing: latency 10–40 ms, heartbeat 150 ms, election timeout 1000–2000 ms | Follows the thesis rule *broadcastTime ≪ electionTimeout ≪ MTBF*. The timeout range is as wide as its minimum, which ch. 9 found keeps split votes rare. The values are slower than a real LAN so the animation stays readable; only the ratios matter. |
+| Pre-Vote (thesis ch. 9) | A node that cannot reach a majority never raises its term, so it cannot depose a healthy leader when it rejoins. |
+| Pre-Vote **together with** CheckQuorum (thesis ch. 6) | Pre-Vote alone can livelock: a leader that only reaches one follower keeps that follower loyal, so nobody can win a pre-vote (Howard & Abraham 2020, scenario B). CheckQuorum makes such a leader step down. |
+| Leader stickiness (thesis ch. 4) | A RequestVote that arrives within a minimum election timeout of hearing from the leader is refused without adopting its term. The `transfer` flag exempts leadership transfers. |
+| Log up-to-date check and commit only by counting current-term entries | These are needed for safety. Without them a node missing committed entries could win, or an entry could be committed and later overwritten (Raft paper Figure 8). |
+| No-op entry at the start of each term (thesis ch. 6) | Commits all earlier entries promptly and gives the new leader a known commit index. |
+| Fast backtracking via `conflictIndex` (thesis ch. 3) | A follower that is far behind catches up in one round per conflicting term instead of one per entry. |
+| Forced election skips Pre-Vote | `electLeader` is an operator action, like a leadership transfer. `expireTimer` shows what a normal timeout does. |
+| Failed nodes still count toward the cluster size | A majority is of the configured cluster, so a minority partition can never elect a leader. |
+| Term, vote and log survive a crash; commit index does not | In real Raft the first three are on stable storage, while `commitIndex` and the state machine are volatile (thesis ch. 3). |
+| Safety auditor in `ElectionManager` | No real node can see the whole cluster. A simulator can, so every run checks the safety properties, the way Jepsen checks real systems offline. |
 | Observer pattern (`ElectionListener`, `SimulationListener`) | The core does not depend on monitoring or storage, and tests can plug in their own listeners. |
-| Randomized timeouts (1500 to 2500 ms) | Makes it unlikely that several nodes become candidates together and split the vote, as in the Raft paper. |
-| Failed nodes still count toward the cluster size | Matches Raft: a majority is of the configured cluster, so a minority partition can never elect a leader. |
-| Term and vote survive a crash | In real Raft they are on stable storage. Keeping them prevents voting twice in one term after a restart. |
-| SQLite via JDBC | Zero installation and a single-file database that any SQLite viewer can open. Plain JDBC keeps the data access visible and easy to explain. |
+| SQLite via JDBC | Zero installation and a single-file database that any SQLite viewer can open. |
 | Save the whole run in one transaction | A run in the database is either complete or absent; it is never half written. |
 | One leader per term enforced in the schema | `PRIMARY KEY (run_id, term)` on `leader_history` repeats the safety rule at the data level. |
+
+## 2.8 Sources
+
+- D. Ongaro, *Consensus: Bridging Theory and Practice*, PhD thesis, Stanford, 2014:
+  ch. 3 (basic Raft, leadership transfer, timing), ch. 4 (disruptive servers),
+  ch. 6 (no-op entry, leader stepping down, ReadIndex and leases), ch. 9 (Pre-Vote,
+  election timeout experiments).
+- D. Ongaro and J. Ousterhout, *In Search of an Understandable Consensus Algorithm
+  (Extended Version)*, 2014, §5.4 (election restriction, Figure 8).
+- H. Howard and I. Abraham, *Raft does not Guarantee Liveness in the face of
+  Network Faults*, Decentralized Thoughts, 2020 (scenarios A and B in
+  `ElectionScenarioTest`).
+- H. Howard and R. Mortier, *Paxos vs Raft: Have we reached consensus on
+  distributed consensus?*, PaPoC 2020.
+- Cloudflare, *A Byzantine failure in the real world*, 2020 (the three-node
+  partial partition in `ElectionScenarioTest`).
+- etcd-io/raft README (CheckQuorum-style step-down, leadership transfer).
+
+Not implemented, and documented as future work: SQLite persistence of term, vote
+and log; ReadIndex and lease-based reads; membership changes and non-voting
+learners; log compaction.

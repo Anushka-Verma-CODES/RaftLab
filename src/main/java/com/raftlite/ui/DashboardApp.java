@@ -26,6 +26,7 @@ import javafx.scene.control.Spinner;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
+import javafx.scene.control.TextField;
 import javafx.scene.control.TitledPane;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
@@ -78,7 +79,11 @@ public final class DashboardApp extends Application {
     private final ComboBox<Integer> nodeChoice = new ComboBox<>();
     private final ComboBox<Integer> linkFrom = new ComboBox<>();
     private final ComboBox<Integer> linkTo = new ComboBox<>();
-    private final ToggleButton heartbeatToggle = new ToggleButton("▶  Start heartbeats");
+    private final ToggleButton heartbeatToggle = new ToggleButton("▶  Run clock");
+    private final ComboBox<String> speedChoice = new ComboBox<>();
+    private final TextField commandField = new TextField();
+    private final Label commandResult = new Label();
+    private boolean errorShown;
     private final Spinner<Integer> clusterSize = new Spinner<>(3, 9, DEFAULT_CLUSTER_SIZE);
 
     // Status bar
@@ -222,13 +227,21 @@ public final class DashboardApp extends Application {
             }
         });
 
-        Button elect = button("Start election", "Make this node a candidate now", this::startElection);
+        Button elect = button("Force election",
+                "Make this node campaign now, skipping Pre-Vote (like an operator command)",
+                this::startElection);
         elect.getStyleClass().add("primary");
         Button crash = button("Crash", "Stop this node: it no longer sends or receives", this::crash);
         crash.getStyleClass().add("danger");
         Button recover = button("Recover", "Restart a crashed node as a follower", this::recover);
         Button isolate = button("Isolate", "Cut every link of this node (network partition)", this::isolate);
         Button reconnect = button("Reconnect", "Restore every link of this node", this::reconnect);
+        Button expire = button("Expire timer",
+                "Fire this node's election timer now: it runs Pre-Vote, which followers of a live leader refuse",
+                this::expireTimer);
+        Button transfer = button("Make leader",
+                "Ask the current leader to hand leadership to this node (TimeoutNow)",
+                this::transferHere);
 
         GridPane nodeButtons = new GridPane();
         nodeButtons.setHgap(6);
@@ -236,7 +249,8 @@ public final class DashboardApp extends Application {
         nodeButtons.add(elect, 0, 0, 2, 1);
         nodeButtons.addRow(1, crash, recover);
         nodeButtons.addRow(2, isolate, reconnect);
-        stretch(elect, crash, recover, isolate, reconnect);
+        nodeButtons.addRow(3, expire, transfer);
+        stretch(elect, crash, recover, isolate, reconnect, expire, transfer);
 
         VBox nodeBox = new VBox(8, new Label("Node (or click it in the view)"), nodeChoice, nodeButtons);
         nodeChoice.setMaxWidth(Double.MAX_VALUE);
@@ -252,11 +266,25 @@ public final class DashboardApp extends Application {
         linkGrid.addRow(0, linkFrom, linkTo);
         linkGrid.addRow(1, cut, restore);
 
+        // --- Client commands ---------------------------------------
+        commandField.setPromptText("e.g. x = 5");
+        commandField.setOnAction(e -> submitCommand());
+        Button submit = button("Submit to leader", "Append the command to the leader's log", this::submitCommand);
+        submit.setMaxWidth(Double.MAX_VALUE);
+        commandResult.setWrapText(true);
+        VBox clientBox = new VBox(8, commandField, submit, commandResult);
+
         // --- Simulation --------------------------------------------
         heartbeatToggle.setMaxWidth(Double.MAX_VALUE);
         heartbeatToggle.setTooltip(new Tooltip(
-                "Leaders send heartbeats every 500 ms; followers that hear nothing for 1.5–2.5 s start an election"));
+                "Advance the virtual clock. Leaders send AppendEntries every 150 ms; followers that "
+                        + "hear nothing for 1–2 s run Pre-Vote and then an election"));
         heartbeatToggle.setOnAction(e -> setHeartbeatsRunning(heartbeatToggle.isSelected()));
+
+        speedChoice.getItems().setAll("0.1×", "0.25×", "0.5×", "1×", "2×");
+        speedChoice.setValue("0.5×");
+        speedChoice.setMaxWidth(Double.MAX_VALUE);
+        speedChoice.setOnAction(e -> applySpeed());
 
         clusterSize.setMaxWidth(Double.MAX_VALUE);
         Button newRun = button("Save run & start new", "Store this run in the database and reset the cluster",
@@ -265,12 +293,14 @@ public final class DashboardApp extends Application {
 
         VBox simulationBox = new VBox(8,
                 heartbeatToggle,
+                new Label("Clock speed"), speedChoice,
                 new Label("Cluster size for next run"), clusterSize,
                 newRun);
 
         VBox controls = new VBox(10,
                 section("Node actions", nodeBox),
                 section("Network link", linkGrid),
+                section("Client command", clientBox),
                 section("Simulation", simulationBox),
                 buildLegend());
         controls.setPadding(new Insets(10));
@@ -291,11 +321,14 @@ public final class DashboardApp extends Application {
         legend.getChildren().addAll(
                 legendRow(ClusterView.FOLLOWER, "Follower"),
                 legendRow(ClusterView.CANDIDATE, "Candidate / vote request"),
+                legendRow(ClusterView.PRE_VOTE_REQUEST, "Pre-vote request"),
                 legendRow(ClusterView.LEADER, "Leader / heartbeat"),
                 legendRow(ClusterView.FAILED, "Failed node / blocked message"),
                 legendRow(Color.web("#2563eb"), "Vote granted"),
                 legendRow(Color.web("#9333ea"), "Vote rejected"),
-                new Label("Grey arc = election timer.\nDashed red line = cut link."));
+                new Label("Grey arc = election timer.\nDashed red line = cut link.\n"
+                        + "Blue pulse = entry committed.\nRed pulse = leader stepped down.\n"
+                        + "Rejection reasons are in the event log."));
 
         return legend;
     }
@@ -358,7 +391,10 @@ public final class DashboardApp extends Application {
         linkTo.setValue(ids.get(1));
 
         heartbeatToggle.setSelected(false);
+        applySpeed();
         setHeartbeatsRunning(false);
+        errorShown = false;
+        commandResult.setText("");
 
         clusterView.setCluster(cluster);
         selectNode(ids.get(0));
@@ -433,6 +469,72 @@ public final class DashboardApp extends Application {
         cluster.electLeader(selectedNodeId);
     }
 
+    private void expireTimer() {
+
+        NodeState state = selectedState();
+
+        if (state == NodeState.FAILED || state == NodeState.LEADER) {
+            Dialogs.warning("Timer not running",
+                    "Only a running follower or candidate has an election timer.");
+            return;
+        }
+
+        cluster.expireTimer(selectedNodeId);
+    }
+
+    private void transferHere() {
+
+        int leader = cluster.getCurrentLeaderId();
+
+        if (leader == -1) {
+            Dialogs.warning("No leader", "There is no leader to hand over from. Run the clock first.");
+            return;
+        }
+
+        if (leader == selectedNodeId || selectedState() == NodeState.FAILED) {
+            Dialogs.warning("Choose another node",
+                    "Pick a running follower to receive leadership from Node " + leader + ".");
+            return;
+        }
+
+        if (!cluster.transferLeadership(selectedNodeId)) {
+            Dialogs.warning("Transfer not started",
+                    "Node " + leader + " is already handing over leadership.");
+            return;
+        }
+
+        if (!cluster.isRunning()) {
+            commandResult.setText("Transfer started: run the clock to let it finish.");
+        }
+    }
+
+    private void submitCommand() {
+
+        String command = commandField.getText() == null ? "" : commandField.getText().trim();
+
+        if (command.isEmpty()) {
+            Dialogs.warning("Empty command", "Type a command to append to the log.");
+            return;
+        }
+
+        int index = cluster.submitCommand(command);
+
+        if (index == -1) {
+            commandResult.setText("Rejected: no leader, or the leader is handing over.");
+        } else {
+            commandResult.setText("Appended at index " + index + " on Node "
+                    + cluster.getCurrentLeaderId() + "; it commits once a majority stores it.");
+            commandField.clear();
+        }
+    }
+
+    private void applySpeed() {
+        String value = speedChoice.getValue();
+        if (cluster != null && value != null) {
+            cluster.setSpeed(Double.parseDouble(value.replace("×", "")));
+        }
+    }
+
     private void crash() {
 
         if (selectedState() == NodeState.FAILED) {
@@ -495,11 +597,11 @@ public final class DashboardApp extends Application {
     private void setHeartbeatsRunning(boolean running) {
 
         if (running) {
-            cluster.startHeartbeats();
-            heartbeatToggle.setText("⏸  Pause heartbeats");
+            cluster.start();
+            heartbeatToggle.setText("⏸  Pause clock");
         } else {
-            cluster.stopHeartbeats();
-            heartbeatToggle.setText("▶  Start heartbeats");
+            cluster.stop();
+            heartbeatToggle.setText("▶  Run clock");
         }
 
         clusterView.setTimersVisible(running);
@@ -517,6 +619,13 @@ public final class DashboardApp extends Application {
 
         for (UiEvent event : bridge.drain()) {
             clusterView.animate(event);
+        }
+
+        if (cluster.getLastError() != null && !errorShown) {
+            errorShown = true;
+            heartbeatToggle.setSelected(false);
+            setHeartbeatsRunning(false);
+            Dialogs.warning("Raft safety violation", cluster.getLastError().getMessage());
         }
 
         clusterView.refresh();

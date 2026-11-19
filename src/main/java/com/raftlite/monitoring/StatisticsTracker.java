@@ -1,5 +1,10 @@
 package com.raftlite.monitoring;
 
+import com.raftlite.VoteRejectReason;
+
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -22,6 +27,10 @@ public final class StatisticsTracker {
     private final AtomicLong nodeFailures = new AtomicLong();
     private final AtomicLong nodeRecoveries = new AtomicLong();
     private final AtomicLong messagesBlocked = new AtomicLong();
+
+    // Not part of SimulationStatistics, so the database schema is unchanged.
+    private final AtomicLong entriesCommitted = new AtomicLong();
+    private final Map<String, AtomicLong> voteRejections = new ConcurrentHashMap<>();
 
     // Duration statistics are updated together, so they are guarded by "this"
     // instead of one atomic per field.
@@ -92,6 +101,27 @@ public final class StatisticsTracker {
 
     public void recordMessageBlocked() {
         messagesBlocked.incrementAndGet();
+    }
+
+    /** Counts a refused vote or pre-vote by its reason (null is counted as unknown). */
+    public void recordVoteRejected(VoteRejectReason reason) {
+        voteRejections.computeIfAbsent(reason == null ? "unknown" : reason.name(),
+                key -> new AtomicLong()).incrementAndGet();
+    }
+
+    public void recordEntryCommitted() {
+        entriesCommitted.incrementAndGet();
+    }
+
+    /** Refused votes and pre-votes per reason, e.g. LEADER_ALIVE -> 4. Kept in memory only. */
+    public Map<String, Long> getVoteRejections() {
+        Map<String, Long> copy = new TreeMap<>();
+        voteRejections.forEach((reason, count) -> copy.put(reason, count.get()));
+        return copy;
+    }
+
+    public long getEntriesCommitted() {
+        return entriesCommitted.get();
     }
 
     public long getTotalElections() {
@@ -194,6 +224,8 @@ public final class StatisticsTracker {
         nodeFailures.set(0);
         nodeRecoveries.set(0);
         messagesBlocked.set(0);
+        entriesCommitted.set(0);
+        voteRejections.clear();
 
         electionDurationSamples = 0;
         totalElectionDurationMillis = 0;

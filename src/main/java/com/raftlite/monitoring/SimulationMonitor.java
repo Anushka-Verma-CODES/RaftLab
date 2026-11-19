@@ -2,6 +2,7 @@ package com.raftlite.monitoring;
 
 import com.raftlite.ElectionListener;
 import com.raftlite.SimulationListener;
+import com.raftlite.VoteRejectReason;
 
 import java.io.PrintStream;
 import java.util.Objects;
@@ -118,6 +119,92 @@ public final class SimulationMonitor
                 "Node " + candidateId + " did not win term " + term +
                         " with " + votes + " vote(s) (majority = " +
                         majority + ")");
+    }
+
+    @Override
+    public void onPreVoteStarted(int candidateId, int proposedTerm) {
+
+        eventLogger.log(
+                SimulationEventType.PRE_VOTE_STARTED,
+                candidateId,
+                proposedTerm,
+                "Node " + candidateId + " started a pre-vote for term " + proposedTerm);
+    }
+
+    @Override
+    public void onPreVoteFailed(int candidateId, int proposedTerm, int votes, int majority) {
+
+        eventLogger.log(
+                SimulationEventType.PRE_VOTE_FAILED,
+                candidateId,
+                proposedTerm,
+                "Node " + candidateId + " got " + votes + " pre-vote(s) for term " +
+                        proposedTerm + " (majority = " + majority + ") and kept its term");
+    }
+
+    @Override
+    public void onVoteResponded(int voterId, int candidateId, int term,
+                                boolean granted, VoteRejectReason reason) {
+        if (!granted) {
+            recordRejection("vote", voterId, candidateId, term, reason);
+        }
+    }
+
+    @Override
+    public void onPreVoteResponded(int voterId, int candidateId, int proposedTerm,
+                                   boolean granted, VoteRejectReason reason) {
+        if (!granted) {
+            recordRejection("pre-vote", voterId, candidateId, proposedTerm, reason);
+        }
+    }
+
+    private void recordRejection(String kind, int voterId, int candidateId,
+                                 int term, VoteRejectReason reason) {
+
+        statistics.recordVoteRejected(reason);
+
+        eventLogger.log(
+                SimulationEventType.VOTE_REJECTED,
+                voterId,
+                term,
+                "Node " + voterId + " refused the " + kind + " of Node " + candidateId +
+                        ": " + (reason == null ? "unknown" : reason.description()));
+    }
+
+    @Override
+    public void onLeaderSteppedDown(int leaderId, int term, String reason) {
+
+        // lastLeaderId is kept, so the next LEADER_CHANGED still names the old leader.
+        eventLogger.log(
+                SimulationEventType.LEADER_STEPPED_DOWN,
+                leaderId,
+                term,
+                "Leader Node " + leaderId + " stepped down in term " + term + ": " + reason);
+    }
+
+    @Override
+    public void onLeadershipTransfer(int fromId, int toId, int term, boolean succeeded) {
+
+        eventLogger.log(
+                SimulationEventType.LEADERSHIP_TRANSFER,
+                fromId,
+                term,
+                succeeded
+                        ? "Leadership moved from Node " + fromId + " to Node " + toId
+                        : "Transfer from Node " + fromId + " to Node " + toId +
+                          " was aborted after one election timeout");
+    }
+
+    @Override
+    public void onEntryCommitted(int leaderId, int index, int term, String command) {
+
+        statistics.recordEntryCommitted();
+
+        eventLogger.log(
+                SimulationEventType.ENTRY_COMMITTED,
+                leaderId,
+                term,
+                "Node " + leaderId + " committed entry " + index + ": " + command);
     }
 
     // ---------------------------------------------------------------
@@ -238,6 +325,8 @@ public final class SimulationMonitor
         out.println();
         out.println("===== SIMULATION STATISTICS =====");
         out.println(statistics.snapshot().toDisplayString());
+        out.println(String.format("Entries committed       : %d", statistics.getEntriesCommitted()));
+        out.println(String.format("Vote rejections         : %s", statistics.getVoteRejections()));
         out.println();
         out.println("===== SIMULATION EVENT LOG (" +
                 eventLogger.getEventCount() + " events) =====");
