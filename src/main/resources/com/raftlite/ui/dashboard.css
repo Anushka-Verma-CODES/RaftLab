@@ -132,3 +132,72 @@
 .mono {
     -fx-font-family: "Consolas", "Menlo", monospace;
 }
+
+.link-oneway {
+    -fx-stroke: #f97316;
+    -fx-stroke-dash-array: 4 5;
+    -fx-stroke-width: 2.5;
+}
+
+.muted {
+    -fx-text-fill: #64748b;
+    -fx-font-size: 12px;
+}
+
+.kbd {
+    -fx-font-family: "Consolas", "Menlo", monospace;
+    -fx-font-size: 11px;
+    -fx-background-color: white;
+    -fx-border-color: #cbd5e1;
+    -fx-border-radius: 4;
+    -fx-background-radius: 4;
+    -fx-padding: 1 6 1 6;
+}
+
+/* Replicated logs */
+.log-scroll {
+    -fx-background-color: white;
+    -fx-background: white;
+    -fx-padding: 6;
+}
+.log-row {
+    -fx-padding: 3 6 3 6;
+    -fx-background-radius: 6;
+}
+.log-row-selected {
+    -fx-background-color: #dbeafe;
+}
+.log-row-failed {
+    -fx-opacity: 0.45;
+}
+.log-node-name {
+    -fx-font-weight: bold;
+}
+.log-index {
+    -fx-text-fill: #94a3b8;
+    -fx-font-size: 11px;
+}
+.log-cell {
+    -fx-text-fill: white;
+    -fx-font-family: "Consolas", "Menlo", monospace;
+    -fx-font-size: 11px;
+    -fx-background-radius: 4;
+}
+.log-cell-pending {
+    -fx-opacity: 0.4;
+    -fx-border-color: #0f172a;
+    -fx-border-style: dashed;
+    -fx-border-radius: 4;
+}
+.log-cell-empty {
+    -fx-border-color: #e2e8f0;
+    -fx-border-style: dotted;
+    -fx-border-radius: 4;
+}
+.state-machine {
+    -fx-padding: 8;
+    -fx-background-color: #f1f5f9;
+    -fx-background-radius: 6;
+    -fx-font-family: "Consolas", "Menlo", monospace;
+    -fx-font-size: 12px;
+}

@@ -3,6 +3,9 @@ package com.raftlite.ui;
 import com.raftlite.monitoring.SimulationEvent;
 import com.raftlite.monitoring.SimulationEventType;
 
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
@@ -21,6 +24,10 @@ import javafx.scene.control.Label;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextField;
+import javafx.scene.control.Button;
+import javafx.scene.control.Tooltip;
+import javafx.stage.FileChooser;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -31,6 +38,7 @@ final class EventLogPane extends BorderPane {
 
     private static final int MAX_ROWS = 3000;
     private static final String ALL_TYPES = "All event types";
+    private static final String ALL_NODES = "All nodes";
 
     private static final DateTimeFormatter TIME =
             DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(ZoneId.systemDefault());
@@ -42,11 +50,15 @@ final class EventLogPane extends BorderPane {
     private final FilteredList<SimulationEvent> filtered = new FilteredList<>(rows);
     private final ComboBox<String> typeFilter = new ComboBox<>();
     private final CheckBox showHeartbeats = new CheckBox("Show heartbeats");
+    private final CheckBox follow = new CheckBox("Follow latest");
+    private final ComboBox<String> nodeFilter = new ComboBox<>();
+    private final TextField search = new TextField();
     private final Label count = new Label();
+    private final TableView<SimulationEvent> table;
 
     EventLogPane() {
 
-        TableView<SimulationEvent> table = new TableView<>(filtered);
+        table = new TableView<>(filtered);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_FLEX_LAST_COLUMN);
         table.setPlaceholder(new Label("No events yet. Start an election to begin."));
 
@@ -104,10 +116,26 @@ final class EventLogPane extends BorderPane {
         typeFilter.setOnAction(e -> applyFilter());
         showHeartbeats.setOnAction(e -> applyFilter());
 
+        nodeFilter.getItems().add(ALL_NODES);
+        nodeFilter.setValue(ALL_NODES);
+        nodeFilter.setOnAction(e -> applyFilter());
+
+        search.setPromptText("Search descriptions…");
+        search.setPrefColumnCount(16);
+        search.textProperty().addListener((obs, old, now) -> applyFilter());
+
+        follow.setSelected(true);
+        follow.setTooltip(new Tooltip("Keep the newest event in view"));
+
+        Button export = new Button("Export CSV…");
+        export.setTooltip(new Tooltip("Save the events currently shown to a CSV file"));
+        export.setOnAction(e -> exportCsv());
+
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        HBox toolbar = new HBox(10, new Label("Filter:"), typeFilter, showHeartbeats, spacer, count);
+        HBox toolbar = new HBox(10, new Label("Filter:"), typeFilter, nodeFilter, search,
+                showHeartbeats, follow, spacer, count, export);
         toolbar.setPadding(new Insets(0, 0, 8, 0));
         toolbar.setAlignment(javafx.geometry.Pos.CENTER_LEFT);
 
@@ -138,6 +166,10 @@ final class EventLogPane extends BorderPane {
         }
 
         updateCount();
+
+        if (follow.isSelected() && !filtered.isEmpty()) {
+            table.scrollTo(filtered.size() - 1);
+        }
     }
 
     void clear() {
@@ -145,11 +177,37 @@ final class EventLogPane extends BorderPane {
         updateCount();
     }
 
+    /** Fills the node filter for a cluster with the given node ids. */
+    void setNodes(List<Integer> nodeIds) {
+        nodeFilter.getItems().setAll(ALL_NODES);
+        for (Integer id : nodeIds) {
+            nodeFilter.getItems().add("Node " + id);
+        }
+        nodeFilter.setValue(ALL_NODES);
+    }
+
+    /** Moves keyboard focus to the search box (Ctrl+F). */
+    void focusSearch() {
+        search.requestFocus();
+    }
+
     private void applyFilter() {
 
         String selected = typeFilter.getValue();
+        String node = nodeFilter.getValue();
+        String text = search.getText() == null ? "" : search.getText().trim().toLowerCase();
 
         filtered.setPredicate(event -> {
+
+            if (node != null && !ALL_NODES.equals(node) && !node.equals("Node " + event.getNodeId())) {
+                return false;
+            }
+
+            if (!text.isEmpty() &&
+                    !event.getDescription().toLowerCase().contains(text) &&
+                    !event.getType().name().toLowerCase().contains(text)) {
+                return false;
+            }
 
             if (!ALL_TYPES.equals(selected)) {
                 return event.getType().name().equals(selected);
@@ -163,5 +221,40 @@ final class EventLogPane extends BorderPane {
 
     private void updateCount() {
         count.setText(filtered.size() + " shown / " + rows.size() + " events");
+    }
+
+    private void exportCsv() {
+
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Export event log");
+        chooser.setInitialFileName("raftlite-events.csv");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV files", "*.csv"));
+
+        java.io.File file = chooser.showSaveDialog(getScene() == null ? null : getScene().getWindow());
+
+        if (file == null) {
+            return;
+        }
+
+        try (PrintWriter out = new PrintWriter(file, StandardCharsets.UTF_8)) {
+
+            out.println("time,event,node,term,description");
+
+            for (SimulationEvent event : List.copyOf(filtered)) {
+                out.println(String.join(",",
+                        TIME.format(event.getTimestamp()),
+                        event.getType().name(),
+                        Integer.toString(event.getNodeId()),
+                        event.hasTerm() ? Integer.toString(event.getTerm()) : "",
+                        csv(event.getDescription())));
+            }
+
+        } catch (IOException e) {
+            Dialogs.error("Could not export the event log", e);
+        }
+    }
+
+    private static String csv(String value) {
+        return "\"" + value.replace("\"", "\"\"") + "\"";
     }
 }

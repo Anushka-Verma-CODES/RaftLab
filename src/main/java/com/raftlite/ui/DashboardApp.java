@@ -2,6 +2,7 @@ package com.raftlite.ui;
 
 import com.raftlite.NodeState;
 import com.raftlite.RaftCluster;
+import com.raftlite.RaftConfig;
 import com.raftlite.RaftNode;
 import com.raftlite.monitoring.EventLogger;
 import com.raftlite.persistence.DatabaseManager;
@@ -9,6 +10,7 @@ import com.raftlite.persistence.PersistenceException;
 import com.raftlite.persistence.SimulationRepository;
 
 import java.util.List;
+import java.util.Random;
 
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
@@ -19,17 +21,22 @@ import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.control.Slider;
 import javafx.scene.control.Spinner;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.control.TextField;
+import javafx.scene.control.TextInputControl;
 import javafx.scene.control.TitledPane;
 import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
@@ -68,12 +75,18 @@ public final class DashboardApp extends Application {
     private long runStartMillis;
     private int eventsShown;
     private int selectedNodeId = 1;
+    private long runSeed;
+    private RaftConfig runConfig = RaftConfig.defaults();
+    private int writeCounter;
 
     // Views
     private final ClusterView clusterView = new ClusterView();
     private final EventLogPane eventLog = new EventLogPane();
     private final StatisticsPane statisticsPane = new StatisticsPane();
+    private final LogPane logPane = new LogPane();
     private RunHistoryPane historyPane;
+    private TabPane tabs;
+    private Tab eventLogTab;
 
     // Controls
     private final ComboBox<Integer> nodeChoice = new ComboBox<>();
@@ -85,11 +98,27 @@ public final class DashboardApp extends Application {
     private final Label commandResult = new Label();
     private boolean errorShown;
     private final Spinner<Integer> clusterSize = new Spinner<>(3, 9, DEFAULT_CLUSTER_SIZE);
+    private final Button step100 = new Button("+100 ms");
+    private final Button step1s = new Button("+1 s");
+
+    // Settings for the next run
+    private final CheckBox preVoteBox = new CheckBox("Pre-Vote");
+    private final CheckBox checkQuorumBox = new CheckBox("CheckQuorum");
+    private final CheckBox stickinessBox = new CheckBox("Leader stickiness");
+    private final Slider lossSlider = new Slider(0, 30, 0);
+    private final Label lossLabel = new Label();
+    private final TextField seedField = new TextField();
+
+    // Scenarios
+    private final ComboBox<Scenario> scenarioChoice = new ComboBox<>();
+    private final Label scenarioInfo = new Label();
 
     // Status bar
     private final Label runLabel = new Label();
     private final Label leaderLabel = new Label();
     private final Label termLabel = new Label();
+    private final Label timeLabel = new Label();
+    private final Label configLabel = new Label();
     private final Label dbLabel = new Label();
 
     private Timeline refresher;
@@ -128,8 +157,10 @@ public final class DashboardApp extends Application {
 
         historyPane = new RunHistoryPane(repository, id -> id == runId && !runSaved);
 
-        TabPane tabs = new TabPane(
-                new Tab("Event log", eventLog),
+        eventLogTab = new Tab("Event log", eventLog);
+        tabs = new TabPane(
+                eventLogTab,
+                new Tab("Replicated logs", logPane),
                 new Tab("Statistics", statisticsPane),
                 new Tab("Run history (database)", historyPane));
         tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
@@ -151,11 +182,12 @@ public final class DashboardApp extends Application {
 
         clusterView.setOnNodeClicked(this::selectNode);
 
-        Scene scene = new Scene(root, 1280, 900);
+        Scene scene = new Scene(root, 1320, 920);
         scene.getStylesheets().add(
                 DashboardApp.class.getResource("dashboard.css").toExternalForm());
+        scene.addEventFilter(KeyEvent.KEY_PRESSED, this::onKey);
 
-        stage.setTitle("RaftLite Dashboard – Raft leader election simulator");
+        stage.setTitle("RaftLite Dashboard – Raft consensus simulator");
         stage.setMinWidth(1000);
         stage.setMinHeight(700);
         stage.setScene(scene);
@@ -196,23 +228,26 @@ public final class DashboardApp extends Application {
         Label title = new Label("RaftLite");
         title.getStyleClass().add("app-title");
 
-        Label subtitle = new Label("Raft leader election simulator");
+        Label subtitle = new Label("Raft consensus simulator");
         subtitle.getStyleClass().add("app-subtitle");
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        for (Label label : new Label[] {title, runLabel, leaderLabel, termLabel, dbLabel}) {
-            label.setMinWidth(Region.USE_PREF_SIZE);   // never truncate to "..."
-        }
+        Label[] chips = {runLabel, configLabel, leaderLabel, termLabel, timeLabel, dbLabel};
 
-        for (Label label : new Label[] {runLabel, leaderLabel, termLabel, dbLabel}) {
+        title.setMinWidth(Region.USE_PREF_SIZE);
+
+        for (Label label : chips) {
+            label.setMinWidth(Region.USE_PREF_SIZE);   // never truncate to "..."
             label.getStyleClass().add("status-chip");
         }
 
         dbLabel.setTooltip(new Tooltip(new java.io.File(databaseFile).getAbsolutePath()));
+        timeLabel.setTooltip(new Tooltip("Virtual time since the run started"));
 
-        HBox header = new HBox(12, title, subtitle, spacer, runLabel, leaderLabel, termLabel, dbLabel);
+        HBox header = new HBox(10, title, subtitle, spacer);
+        header.getChildren().addAll(chips);
         header.setAlignment(Pos.CENTER_LEFT);
         header.getStyleClass().add("header");
         return header;
@@ -257,14 +292,40 @@ public final class DashboardApp extends Application {
 
         // --- Single link -------------------------------------------
         Button cut = button("Cut link", "Messages between the two nodes are dropped", this::cutLink);
-        Button restore = button("Restore link", "Reconnect the two nodes", this::restoreLink);
-        stretch(cut, restore, linkFrom, linkTo);
+        Button restore = button("Restore link", "Reconnect the two nodes in both directions", this::restoreLink);
+        Button block = button("Block A → B",
+                "One-way fault: messages from the first node to the second are dropped, "
+                        + "the other direction still works", this::blockDirection);
+        Button unblock = button("Unblock A → B", "Remove the one-way fault", this::unblockDirection);
+        Button heal = button("Heal network", "Restore every link and remove every one-way fault (H)",
+                this::healNetwork);
+        stretch(cut, restore, block, unblock, heal, linkFrom, linkTo);
 
         GridPane linkGrid = new GridPane();
         linkGrid.setHgap(6);
         linkGrid.setVgap(6);
-        linkGrid.addRow(0, linkFrom, linkTo);
+        linkGrid.addRow(0, labelled("A", linkFrom), labelled("B", linkTo));
         linkGrid.addRow(1, cut, restore);
+        linkGrid.addRow(2, block, unblock);
+        linkGrid.add(heal, 0, 3, 2, 1);
+
+        // --- Scenarios ---------------------------------------------
+        scenarioChoice.getItems().setAll(buildScenarios());
+        scenarioChoice.setMaxWidth(Double.MAX_VALUE);
+        scenarioChoice.setOnAction(e -> {
+            Scenario scenario = scenarioChoice.getValue();
+            scenarioInfo.setText(scenario == null ? "" : scenario.description());
+        });
+        scenarioChoice.getSelectionModel().selectFirst();
+        scenarioInfo.setText(scenarioChoice.getValue().description());
+        scenarioInfo.setWrapText(true);
+        scenarioInfo.getStyleClass().add("muted");
+
+        Button runScenario = button("Run scenario", "Apply this scenario to the current cluster and run the clock",
+                this::runScenario);
+        runScenario.getStyleClass().add("primary");
+        runScenario.setMaxWidth(Double.MAX_VALUE);
+        VBox scenarioBox = new VBox(8, scenarioChoice, scenarioInfo, runScenario);
 
         // --- Client commands ---------------------------------------
         commandField.setPromptText("e.g. x = 5");
@@ -291,31 +352,120 @@ public final class DashboardApp extends Application {
                 () -> startNewRun(clusterSize.getValue()));
         newRun.setMaxWidth(Double.MAX_VALUE);
 
+        step100.setTooltip(new Tooltip("Advance the paused clock by 100 ms (S)"));
+        step100.setOnAction(e -> step(100));
+        step1s.setTooltip(new Tooltip("Advance the paused clock by one second"));
+        step1s.setOnAction(e -> step(1000));
+        HBox stepRow = new HBox(6, step100, step1s);
+        stretch(step100, step1s);
+        HBox.setHgrow(step100, Priority.ALWAYS);
+        HBox.setHgrow(step1s, Priority.ALWAYS);
+
         VBox simulationBox = new VBox(8,
                 heartbeatToggle,
-                new Label("Clock speed"), speedChoice,
-                new Label("Cluster size for next run"), clusterSize,
-                newRun);
+                stepRow,
+                new Label("Clock speed"), speedChoice);
 
         VBox controls = new VBox(10,
-                section("Node actions", nodeBox),
-                section("Network link", linkGrid),
-                section("Client command", clientBox),
-                section("Simulation", simulationBox),
-                buildLegend());
+                section("Scenarios", scenarioBox, true),
+                section("Node actions", nodeBox, true),
+                section("Network", linkGrid, true),
+                section("Client command", clientBox, true),
+                section("Clock", simulationBox, true),
+                section("Next run", buildRunSettings(newRun), true),
+                section("Legend", buildLegend(), false),
+                section("Keyboard shortcuts", buildShortcuts(), false));
         controls.setPadding(new Insets(10));
-        controls.setPrefWidth(270);
+        controls.setPrefWidth(290);
 
         ScrollPane scroll = new ScrollPane(controls);
         scroll.setFitToWidth(true);
-        scroll.setMinWidth(290);
+        scroll.setMinWidth(310);
         scroll.getStyleClass().add("controls");
         return scroll;
     }
 
+    private VBox buildRunSettings(Button newRun) {
+
+        preVoteBox.setSelected(true);
+        checkQuorumBox.setSelected(true);
+        stickinessBox.setSelected(true);
+        preVoteBox.setTooltip(new Tooltip("A node raises its term only if a majority would vote for it"));
+        checkQuorumBox.setTooltip(new Tooltip("A leader that cannot reach a majority steps down"));
+        stickinessBox.setTooltip(new Tooltip("Followers refuse votes while they hear from a live leader"));
+
+        Button robust = button("Robust", "Turn on all three extensions", () -> setExtensions(true));
+        Button classic = button("Classic", "Plain Raft from the original paper: all extensions off",
+                () -> setExtensions(false));
+        HBox presets = new HBox(6, robust, classic);
+        stretch(robust, classic);
+        HBox.setHgrow(robust, Priority.ALWAYS);
+        HBox.setHgrow(classic, Priority.ALWAYS);
+
+        lossSlider.setMajorTickUnit(10);
+        lossSlider.setShowTickMarks(true);
+        lossSlider.setBlockIncrement(1);
+        lossSlider.valueProperty().addListener((obs, old, now) -> updateLossLabel());
+        updateLossLabel();
+
+        seedField.setPromptText("random");
+        seedField.setTooltip(new Tooltip(
+                "The same seed and actions replay the same run. Leave empty for a random seed."));
+
+        clusterSize.setTooltip(new Tooltip("Number of nodes (3–9)"));
+
+        return new VBox(8,
+                new Label("Raft extensions"), presets, preVoteBox, checkQuorumBox, stickinessBox,
+                lossLabel, lossSlider,
+                new Label("Cluster size"), clusterSize,
+                new Label("Random seed"), seedField,
+                newRun);
+    }
+
+    private void setExtensions(boolean enabled) {
+        preVoteBox.setSelected(enabled);
+        checkQuorumBox.setSelected(enabled);
+        stickinessBox.setSelected(enabled);
+    }
+
+    private void updateLossLabel() {
+        lossLabel.setText(String.format("Message loss: %.0f%%", lossSlider.getValue()));
+    }
+
+    private static VBox buildShortcuts() {
+
+        String[][] keys = {
+                {"Space", "Run / pause clock"}, {"S", "Step 100 ms"},
+                {"1 – 9", "Select node"}, {"E", "Force election"},
+                {"C / R", "Crash / recover"}, {"I / U", "Isolate / reconnect"},
+                {"T", "Expire timer"}, {"L", "Make leader"},
+                {"W", "Submit a write"}, {"H", "Heal network"},
+                {"Ctrl+F", "Search event log"}
+        };
+
+        GridPane grid = new GridPane();
+        grid.setHgap(10);
+        grid.setVgap(4);
+
+        for (int i = 0; i < keys.length; i++) {
+            Label key = new Label(keys[i][0]);
+            key.getStyleClass().add("kbd");
+            grid.addRow(i, key, new Label(keys[i][1]));
+        }
+
+        return new VBox(grid);
+    }
+
+    private static VBox labelled(String text, Region control) {
+        VBox box = new VBox(2, new Label(text), control);
+        box.setMaxWidth(Double.MAX_VALUE);
+        GridPane.setHgrow(box, Priority.ALWAYS);
+        return box;
+    }
+
     private VBox buildLegend() {
 
-        VBox legend = new VBox(5, new Label("Legend"));
+        VBox legend = new VBox(5);
         legend.getStyleClass().add("legend");
 
         legend.getChildren().addAll(
@@ -326,7 +476,9 @@ public final class DashboardApp extends Application {
                 legendRow(ClusterView.FAILED, "Failed node / blocked message"),
                 legendRow(Color.web("#2563eb"), "Vote granted"),
                 legendRow(Color.web("#9333ea"), "Vote rejected"),
+                legendRow(Color.web("#f97316"), "One-way link fault"),
                 new Label("Grey arc = election timer.\nDashed red line = cut link.\n"
+                        + "Dashed orange line = one-way fault.\n"
                         + "Blue pulse = entry committed.\nRed pulse = leader stepped down.\n"
                         + "Rejection reasons are in the event log."));
 
@@ -339,9 +491,10 @@ public final class DashboardApp extends Application {
         return row;
     }
 
-    private static TitledPane section(String title, javafx.scene.Node content) {
+    private static TitledPane section(String title, javafx.scene.Node content, boolean expanded) {
         TitledPane pane = new TitledPane(title, content);
-        pane.setCollapsible(false);
+        pane.setExpanded(expanded);
+        pane.setAnimated(false);
         return pane;
     }
 
@@ -368,12 +521,19 @@ public final class DashboardApp extends Application {
         try {
             finishCurrentRun();
 
-            cluster = new RaftCluster(size);
+            runConfig = RaftConfig.defaults()
+                    .withPreVote(preVoteBox.isSelected())
+                    .withCheckQuorum(checkQuorumBox.isSelected())
+                    .withLeaderStickiness(stickinessBox.isSelected())
+                    .withLossRate(Math.round(lossSlider.getValue()) / 100.0);
+            runSeed = readSeed();
+
+            cluster = new RaftCluster(size, runConfig, runSeed);
             bridge = new UiEventBridge();
             cluster.addSimulationListener(bridge);
             cluster.addElectionListener(bridge);
 
-            runId = repository.startRun(size, "Dashboard session");
+            runId = repository.startRun(size, "Dashboard · " + describeConfig(runConfig) + " · seed " + runSeed);
             runSaved = false;
             runStartMillis = System.currentTimeMillis();
             eventsShown = 0;
@@ -394,12 +554,16 @@ public final class DashboardApp extends Application {
         applySpeed();
         setHeartbeatsRunning(false);
         errorShown = false;
+        writeCounter = 0;
         commandResult.setText("");
 
         clusterView.setCluster(cluster);
         selectNode(ids.get(0));
 
         eventLog.clear();
+        eventLog.setNodes(ids);
+        logPane.clear();
+        logPane.refresh(cluster, selectedNodeId);
         statisticsPane.clear();
         statisticsPane.showStatistics(cluster.getMonitor().getStatistics());
         updateStatusBar();
@@ -407,6 +571,49 @@ public final class DashboardApp extends Application {
         if (historyPane != null) {
             historyPane.reload();
         }
+    }
+
+    /** The seed typed by the user, or a fresh random one (shown in the header so a run can be replayed). */
+    private long readSeed() {
+
+        String text = seedField.getText() == null ? "" : seedField.getText().trim();
+
+        if (!text.isEmpty()) {
+            try {
+                return Long.parseLong(text);
+            } catch (NumberFormatException e) {
+                Dialogs.warning("Invalid seed", "\"" + text + "\" is not a whole number; using a random seed.");
+            }
+        }
+
+        return new Random().nextInt(1_000_000);
+    }
+
+    private static String describeConfig(RaftConfig config) {
+
+        String variant;
+
+        if (config.preVote() && config.checkQuorum() && config.leaderStickiness()) {
+            variant = "Robust Raft";
+        } else if (!config.preVote() && !config.checkQuorum() && !config.leaderStickiness()) {
+            variant = "Classic Raft";
+        } else {
+            List<String> on = new java.util.ArrayList<>();
+            if (config.preVote()) {
+                on.add("Pre-Vote");
+            }
+            if (config.checkQuorum()) {
+                on.add("CheckQuorum");
+            }
+            if (config.leaderStickiness()) {
+                on.add("stickiness");
+            }
+            variant = on.isEmpty() ? "Classic Raft" : "Raft + " + String.join(", ", on);
+        }
+
+        return config.lossRate() > 0
+                ? variant + String.format(" · %.0f%% loss", config.lossRate() * 100)
+                : variant;
     }
 
     /**
@@ -444,6 +651,10 @@ public final class DashboardApp extends Application {
         selectedNodeId = nodeId;
         nodeChoice.setValue(nodeId);
         clusterView.setSelectedNode(nodeId);
+
+        if (cluster != null) {
+            logPane.refresh(cluster, nodeId);
+        }
     }
 
     private NodeState selectedState() {
@@ -594,6 +805,281 @@ public final class DashboardApp extends Application {
         cluster.reconnectNodes(a, b);
     }
 
+    private void blockDirection() {
+
+        Integer a = linkFrom.getValue();
+        Integer b = linkTo.getValue();
+
+        if (a == null || b == null || a.equals(b)) {
+            Dialogs.warning("Choose two different nodes", "A link connects two different nodes.");
+            return;
+        }
+
+        cluster.blockDirection(a, b);
+    }
+
+    private void unblockDirection() {
+
+        Integer a = linkFrom.getValue();
+        Integer b = linkTo.getValue();
+
+        if (a != null && b != null) {
+            cluster.unblockDirection(a, b);
+        }
+    }
+
+    /** Restores every link and removes every one-way fault. Crashed nodes stay crashed. */
+    private void healNetwork() {
+
+        List<Integer> ids = cluster.getNodes().stream().map(RaftNode::getNodeId).toList();
+
+        for (int a : ids) {
+            cluster.reconnectNode(a);
+            for (int b : ids) {
+                if (a != b) {
+                    cluster.unblockDirection(a, b);
+                }
+            }
+        }
+    }
+
+    /** Advances the paused clock, so a single heartbeat or vote can be followed step by step. */
+    private void step(long millis) {
+
+        if (cluster.isRunning()) {
+            return;
+        }
+
+        try {
+            cluster.runFor(millis);
+        } catch (RuntimeException e) {
+            Dialogs.warning("Raft safety violation", e.getMessage());
+        }
+
+        onTick();
+    }
+
+    private void runClock() {
+        heartbeatToggle.setSelected(true);
+        setHeartbeatsRunning(true);
+    }
+
+    /** Id of the current leader, or -1 after telling the user that the scenario needs one. */
+    private int requireLeader() {
+
+        int leader = cluster.getCurrentLeaderId();
+
+        if (leader == -1) {
+            Dialogs.warning("No leader yet",
+                    "This scenario starts from a cluster with a leader. Run \"Elect a leader\" "
+                            + "(or run the clock) first.");
+        }
+
+        return leader;
+    }
+
+    private void submitWrites(int count) {
+
+        int last = -1;
+
+        for (int i = 0; i < count; i++) {
+            writeCounter++;
+            last = cluster.submitCommand("x = " + writeCounter);
+        }
+
+        commandResult.setText(last == -1
+                ? "Rejected: no leader, or the leader is handing over."
+                : "Submitted " + count + " write(s) up to index " + last
+                        + "; see the \"Replicated logs\" tab.");
+    }
+
+    // ---------------------------------------------------------------
+    // Scenarios: one-click setups of classic Raft situations
+    // ---------------------------------------------------------------
+
+    private record Scenario(String name, String description, Runnable action) {
+        @Override
+        public String toString() {
+            return name;
+        }
+    }
+
+    private List<Scenario> buildScenarios() {
+        return List.of(
+                new Scenario("Elect a leader",
+                        "Runs the clock. Followers hear no leader, time out after 1–2 s, run Pre-Vote "
+                                + "and elect one leader by majority.",
+                        this::runClock),
+                new Scenario("Replicate writes",
+                        "Sends five client writes to the leader. Watch them spread in the "
+                                + "\"Replicated logs\" tab and turn solid once a majority stores them.",
+                        () -> {
+                            if (requireLeader() != -1) {
+                                submitWrites(5);
+                                runClock();
+                            }
+                        }),
+                new Scenario("Leader crash",
+                        "Crashes the leader. After an election timeout the survivors elect a new "
+                                + "leader in a higher term. Recover the old one to see it rejoin as a follower.",
+                        () -> {
+                            int leader = requireLeader();
+                            if (leader != -1) {
+                                cluster.crashNode(leader);
+                                selectNode(leader);
+                                runClock();
+                            }
+                        }),
+                new Scenario("Isolated leader",
+                        "Cuts every link of the leader. The majority elects a new leader; the old one "
+                                + "steps down through CheckQuorum (or keeps believing it leads in classic Raft). "
+                                + "Heal the network to watch it catch up.",
+                        () -> {
+                            int leader = requireLeader();
+                            if (leader != -1) {
+                                cluster.disconnectNode(leader);
+                                selectNode(leader);
+                                runClock();
+                            }
+                        }),
+                new Scenario("Minority partition",
+                        "Splits the cluster so the leader keeps only a minority, then sends it a write. "
+                                + "That write can never commit; the majority side elects a new leader and "
+                                + "overwrites it after healing.",
+                        this::minorityPartition),
+                new Scenario("One-way link failure",
+                        "Blocks messages from the leader to one follower, while the follower can still "
+                                + "reach everybody. Compare Robust and Classic Raft: without Pre-Vote and "
+                                + "stickiness the follower keeps disrupting the cluster.",
+                        () -> {
+                            int leader = requireLeader();
+                            if (leader != -1) {
+                                int victim = firstOtherThan(leader);
+                                cluster.blockDirection(leader, victim);
+                                linkFrom.setValue(leader);
+                                linkTo.setValue(victim);
+                                selectNode(victim);
+                                runClock();
+                            }
+                        }),
+                new Scenario("Heal everything",
+                        "Restores every link, removes one-way faults and recovers crashed nodes.",
+                        () -> {
+                            healNetwork();
+                            for (RaftNode node : cluster.getNodes()) {
+                                if (node.getState() == NodeState.FAILED) {
+                                    cluster.recoverNode(node.getNodeId());
+                                }
+                            }
+                            runClock();
+                        }));
+    }
+
+    private void runScenario() {
+        Scenario scenario = scenarioChoice.getValue();
+        if (scenario != null) {
+            scenario.action().run();
+        }
+    }
+
+    private void minorityPartition() {
+
+        int leader = requireLeader();
+
+        if (leader == -1) {
+            return;
+        }
+
+        List<Integer> ids = cluster.getNodes().stream().map(RaftNode::getNodeId).toList();
+        int minoritySize = (ids.size() - 1) / 2;   // leader + followers, still short of a majority
+
+        List<Integer> minority = new java.util.ArrayList<>(List.of(leader));
+        for (int id : ids) {
+            if (minority.size() < minoritySize && id != leader) {
+                minority.add(id);
+            }
+        }
+
+        for (int a : minority) {
+            for (int b : ids) {
+                if (!minority.contains(b)) {
+                    cluster.disconnectNodes(a, b);
+                }
+            }
+        }
+
+        writeCounter++;
+        int index = cluster.submitCommand("lost = " + writeCounter);
+        commandResult.setText("Partition " + minority + " | rest. Write sent to the old leader at index "
+                + index + ": it cannot commit without a majority.");
+        selectNode(leader);
+        runClock();
+    }
+
+    private int firstOtherThan(int nodeId) {
+        return cluster.getNodes().stream()
+                .map(RaftNode::getNodeId)
+                .filter(id -> id != nodeId && cluster.getNodes().get(id - 1).getState() != NodeState.FAILED)
+                .findFirst().orElse(nodeId == 1 ? 2 : 1);
+    }
+
+    // ---------------------------------------------------------------
+    // Keyboard shortcuts
+    // ---------------------------------------------------------------
+
+    private void onKey(KeyEvent event) {
+
+        if (event.isShortcutDown() && event.getCode() == KeyCode.F) {
+            tabs.getSelectionModel().select(eventLogTab);
+            eventLog.focusSearch();
+            event.consume();
+            return;
+        }
+
+        // Typing in a text field must not trigger shortcuts.
+        if (event.getTarget() instanceof TextInputControl || event.isShortcutDown() || event.isAltDown()) {
+            return;
+        }
+
+        if (event.getCode() == KeyCode.ESCAPE) {
+            return;
+        }
+
+        String text = event.getText();
+
+        if (text != null && text.length() == 1 && Character.isDigit(text.charAt(0))) {
+            int id = text.charAt(0) - '0';
+            if (id >= 1 && id <= cluster.getClusterSize()) {
+                selectNode(id);
+                event.consume();
+            }
+            return;
+        }
+
+        Runnable action = switch (event.getCode()) {
+            case SPACE -> () -> {
+                heartbeatToggle.setSelected(!heartbeatToggle.isSelected());
+                setHeartbeatsRunning(heartbeatToggle.isSelected());
+            };
+            case S -> () -> step(100);
+            case E -> this::startElection;
+            case C -> this::crash;
+            case R -> this::recover;
+            case I -> this::isolate;
+            case U -> this::reconnect;
+            case T -> this::expireTimer;
+            case L -> this::transferHere;
+            case H -> this::healNetwork;
+            case W -> () -> submitWrites(1);
+            default -> null;
+        };
+
+        if (action != null) {
+            action.run();
+            event.consume();
+        }
+    }
+
     private void setHeartbeatsRunning(boolean running) {
 
         if (running) {
@@ -605,6 +1091,8 @@ public final class DashboardApp extends Application {
         }
 
         clusterView.setTimersVisible(running);
+        step100.setDisable(running);
+        step1s.setDisable(running);
     }
 
     // ---------------------------------------------------------------
@@ -629,6 +1117,8 @@ public final class DashboardApp extends Application {
         }
 
         clusterView.refresh();
+        logPane.refresh(cluster, selectedNodeId);
+        timeLabel.setText(String.format("t = %.1f s", cluster.now() / 1000.0));
 
         EventLogger log = cluster.getMonitor().getEventLogger();
         int total = log.getEventCount();
@@ -672,7 +1162,8 @@ public final class DashboardApp extends Application {
                     .collect(java.util.stream.Collectors.joining("; ")) + ")";
         }
 
-        runLabel.setText("Run #" + runId);
+        runLabel.setText("Run #" + runId + " · seed " + runSeed);
+        configLabel.setText(describeConfig(runConfig));
         leaderLabel.setText(leaderText);
         leaderLabel.getStyleClass().removeAll("chip-ok", "chip-warn");
         leaderLabel.getStyleClass().add(leader == -1 ? "chip-warn" : "chip-ok");

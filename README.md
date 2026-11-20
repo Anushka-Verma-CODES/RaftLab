@@ -38,8 +38,12 @@ run is logged, measured and stored in a SQLite database.
 - **Database integration**: each run, its full event log, its leader history and
   its statistics are saved to SQLite in one transaction and can be queried later.
 - **JavaFX dashboard**: animated cluster view (pre-votes, votes, AppendEntries,
-  commits, step-downs, election timers), clock speed control, fault buttons,
-  client commands, a live event log, charts, and the run history.
+  commits, step-downs, election timers), clock speed control and single-step,
+  fault buttons (including one-way link faults), one-click scenarios (leader
+  crash, isolated leader, minority partition, one-way failure), client commands,
+  a replicated-log view that lines up every node's log by index, a searchable
+  event log with CSV export, charts, the run history, per-run settings (Raft
+  extensions on/off, message loss, seed) and keyboard shortcuts.
 - **Tests**: 140 JUnit 5 tests, including scenarios from the Raft literature run
   with and without the extensions.
 
