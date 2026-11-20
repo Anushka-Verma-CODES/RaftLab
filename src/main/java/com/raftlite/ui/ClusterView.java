@@ -200,12 +200,12 @@ final class ClusterView extends Pane {
             int a = Integer.parseInt(ids[0]);
             int b = Integer.parseInt(ids[1]);
 
-            boolean cut = !cluster.isLinkConnected(a, b);
-
             line.getStyleClass().setAll("link");
 
-            if (cut) {
+            if (cluster.isLinkCut(a, b)) {
                 line.getStyleClass().add("link-cut");
+            } else if (cluster.isDirectionBlocked(a, b) || cluster.isDirectionBlocked(b, a)) {
+                line.getStyleClass().add("link-oneway");
             }
         });
     }

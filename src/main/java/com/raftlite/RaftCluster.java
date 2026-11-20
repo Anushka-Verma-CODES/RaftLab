@@ -429,6 +429,16 @@ public class RaftCluster implements NodeEnvironment {
                 !network.isDirectionBlocked(nodeB, nodeA);
     }
 
+    /** True if the link between the two nodes is cut in both directions. */
+    public boolean isLinkCut(int nodeA, int nodeB) {
+        return network.isLinkDisconnected(nodeA, nodeB);
+    }
+
+    /** True if messages from {@code fromId} to {@code toId} are dropped by a one-way fault. */
+    public boolean isDirectionBlocked(int fromId, int toId) {
+        return network.isDirectionBlocked(fromId, toId);
+    }
+
     /** Registers an extra observer of network traffic, timeouts and faults. */
     public void addSimulationListener(SimulationListener listener) {
         network.addListener(listener);
