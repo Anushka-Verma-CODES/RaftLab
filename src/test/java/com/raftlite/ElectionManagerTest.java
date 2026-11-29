@@ -1,7 +1,6 @@
 package com.raftlite;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -11,26 +10,18 @@ import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Tests for running elections, the majority rule and the leader history. */
+/** The majority rule, the leader history and the safety checks. */
 class ElectionManagerTest {
 
-    private List<RaftNode> nodes;
+    private RaftCluster cluster;
     private ElectionManager elections;
     private final List<String> calls = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
 
-        nodes = new ArrayList<>();
-        NetworkSimulator network = new NetworkSimulator();
-
-        for (int id = 1; id <= 5; id++) {
-            RaftNode node = new RaftNode(id);
-            nodes.add(node);
-            network.registerNode(node);
-        }
-
-        elections = new ElectionManager(nodes, network);
+        cluster = new RaftCluster(5, RaftConfig.defaults(), 11);
+        elections = cluster.getElectionManager();
 
         elections.addListener(new ElectionListener() {
             @Override
@@ -40,7 +31,7 @@ class ElectionManagerTest {
 
             @Override
             public void onLeaderElected(int leaderId, int term, int votes, long durationMillis) {
-                calls.add("elected " + leaderId + " t" + term + " v" + votes);
+                calls.add("elected " + leaderId + " t" + term);
             }
 
             @Override
@@ -48,10 +39,6 @@ class ElectionManagerTest {
                 calls.add("failed " + candidateId + " t" + term + " v" + votes + "/" + majority);
             }
         });
-    }
-
-    private RaftNode node(int id) {
-        return nodes.get(id - 1);
     }
 
     @Test
@@ -65,86 +52,115 @@ class ElectionManagerTest {
     }
 
     @Test
-    void candidateWithAllVotesBecomesLeader() throws ElectionException {
+    void candidateWithAMajorityBecomesLeader() {
 
-        assertTrue(elections.runElection(2));
+        assertTrue(cluster.electLeaderAndWait(2));
 
-        assertEquals(NodeState.LEADER, node(2).getState());
         assertEquals(2, elections.getLeaderForTerm(1).orElseThrow());
-        assertEquals(List.of("started 2 t1", "elected 2 t1 v5"), calls);
+        assertEquals(List.of("started 2 t1", "elected 2 t1"), calls);
 
         for (int id : new int[] {1, 3, 4, 5}) {
-            assertEquals(1, node(id).getCurrentTerm());
-            assertEquals(2, node(id).getVotedFor());
+            assertEquals(1, cluster.getNodeById(id).getCurrentTerm());
         }
     }
 
     @Test
-    void electionSucceedsWithExactlyAMajorityAlive() throws ElectionException {
+    void electionSucceedsWithExactlyAMajorityAlive() {
 
-        node(4).fail();
-        node(5).fail();
+        cluster.crashNode(4);
+        cluster.crashNode(5);
 
-        assertTrue(elections.runElection(1));
-        assertEquals("elected 1 t1 v3", calls.get(1));
+        assertTrue(cluster.electLeaderAndWait(1));
     }
 
     @Test
-    void electionFailsWithoutAMajority() throws ElectionException {
+    void electionFailsAsSoonAsAMajorityIsImpossible() {
 
-        node(3).fail();
-        node(4).fail();
-        node(5).fail();
+        cluster.crashNode(3);
+        cluster.crashNode(4);
+        cluster.crashNode(5);
 
-        assertFalse(elections.runElection(1));
+        // Two live nodes cannot answer "no" three times, so the round stays
+        // undecided until the timer fires: a split vote, reported as failed.
+        cluster.electLeader(1);
+        cluster.runFor(RaftConfig.defaults().maxElectionTimeout());
 
-        assertEquals(NodeState.CANDIDATE, node(1).getState());
+        assertEquals(NodeState.FOLLOWER, cluster.getNodeById(1).getState(),
+                "after the failed round node 1 is back to Pre-Vote, which keeps it a follower");
         assertTrue(elections.getLeaderForTerm(1).isEmpty());
-        assertEquals("failed 1 t1 v2/3", calls.get(1));
+        assertTrue(calls.contains("failed 1 t1 v2/3"), calls.toString());
     }
 
     @Test
-    void unknownCandidateIsRejected() {
+    void historyRecordsTheLeaderOfEveryTerm() {
 
-        ElectionException error = assertThrows(
-                ElectionException.class, () -> elections.runElection(9));
-
-        assertTrue(error.getMessage().contains("does not exist"));
-        assertEquals(0, elections.getElectionAttempts());
-    }
-
-    @Test
-    void failedCandidateIsRejected() {
-
-        node(1).fail();
-
-        assertThrows(ElectionException.class, () -> elections.runElection(1));
-    }
-
-    @Test
-    void historyRecordsTheLeaderOfEveryTerm() throws ElectionException {
-
-        elections.runElection(1);
-        elections.runElection(3);
-        elections.runElection(5);
+        cluster.electLeaderAndWait(1);
+        cluster.electLeaderAndWait(3);
+        cluster.electLeaderAndWait(5);
 
         assertEquals(3, elections.getElectionAttempts());
         assertEquals(1, elections.getLeaderHistory().get(1));
         assertEquals(3, elections.getLeaderHistory().get(2));
         assertEquals(5, elections.getLeaderHistory().get(3));
 
-        // Earlier leaders stepped down when they saw the newer term.
-        assertEquals(NodeState.FOLLOWER, node(1).getState());
-        assertEquals(NodeState.FOLLOWER, node(3).getState());
-        assertEquals(NodeState.LEADER, node(5).getState());
+        assertEquals(NodeState.FOLLOWER, cluster.getNodeById(1).getState());
+        assertEquals(NodeState.FOLLOWER, cluster.getNodeById(3).getState());
+        assertEquals(NodeState.LEADER, cluster.getNodeById(5).getState());
     }
 
     @Test
-    void leaderHistoryCannotBeModifiedFromOutside() throws ElectionException {
+    void leaderHistoryCannotBeModifiedFromOutside() {
 
-        elections.runElection(1);
+        cluster.electLeaderAndWait(1);
 
         assertThrows(UnsupportedOperationException.class,
                 () -> elections.getLeaderHistory().put(2, 2));
+    }
+
+    // ---------------------------------------------------------------
+    // Safety checks: a deliberately broken event must be caught
+    // ---------------------------------------------------------------
+
+    @Test
+    void votingTwiceInOneTermIsAViolation() {
+
+        elections.voteCast(4, 2, 3);
+        elections.voteCast(4, 2, 3);   // repeating the same vote is fine
+
+        assertThrows(SafetyViolationException.class, () -> elections.voteCast(4, 2, 5));
+    }
+
+    @Test
+    void twoLeadersInOneTermIsAViolation() {
+
+        cluster.electLeaderAndWait(1);
+
+        assertThrows(SafetyViolationException.class,
+                () -> elections.leaderElected(cluster.getNodeById(2), 1, 3, 0));
+    }
+
+    @Test
+    void applyingDifferentEntriesAtOneIndexIsAViolation() {
+
+        elections.entryApplied(1, new LogEntry(1, 1, "a"));
+        elections.entryApplied(2, new LogEntry(1, 1, "a"));
+
+        assertThrows(SafetyViolationException.class,
+                () -> elections.entryApplied(3, new LogEntry(1, 2, "b")));
+    }
+
+    @Test
+    void leaderWithoutACommittedEntryIsAViolation() {
+
+        cluster.electLeaderAndWait(1);
+        cluster.submitCommand("x");
+        cluster.runFor(500);
+
+        // A follower that holds every committed entry passes the check...
+        elections.leaderElected(cluster.getNodeById(3), 7, 3, 0);
+
+        // ...but a node with an empty log could never be a legal leader.
+        RaftNode empty = new RaftNode(9, RaftConfig.defaults(), new SimulationClock(0));
+        assertThrows(SafetyViolationException.class, () -> elections.leaderElected(empty, 8, 3, 0));
     }
 }

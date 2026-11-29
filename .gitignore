@@ -2,3 +2,6 @@ target/
 help.txt
 # Local SQLite databases created by the demo
 *.db
+
+# Personal study notes
+RaftLite_How_It_Works.pdf

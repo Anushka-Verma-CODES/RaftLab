@@ -15,6 +15,33 @@ public interface SimulationListener {
     default void onHeartbeatSent(int leaderId, int followerId, int term) {
     }
 
+    /** A candidate's vote request was delivered to another node. */
+    default void onVoteRequested(int candidateId, int voterId, int term) {
+    }
+
+    /** A node answered a vote request (granted or rejected). */
+    default void onVoteResponded(int voterId, int candidateId, int term, boolean granted) {
+    }
+
+    /**
+     * A node answered a vote request; {@code reason} says why a vote was
+     * refused and is null when it was granted. By default this forwards to
+     * the shorter method, so older listeners keep working.
+     */
+    default void onVoteResponded(int voterId, int candidateId, int term,
+                                 boolean granted, VoteRejectReason reason) {
+        onVoteResponded(voterId, candidateId, term, granted);
+    }
+
+    /** A pre-candidate's pre-vote request was delivered to another node. */
+    default void onPreVoteRequested(int candidateId, int voterId, int proposedTerm) {
+    }
+
+    /** A node answered a pre-vote request. */
+    default void onPreVoteResponded(int voterId, int candidateId, int proposedTerm,
+                                    boolean granted, VoteRejectReason reason) {
+    }
+
     /** A follower accepted a heartbeat from a leader. */
     default void onHeartbeatReceived(int leaderId, int followerId, int term) {
     }

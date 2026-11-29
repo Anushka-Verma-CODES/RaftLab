@@ -53,19 +53,26 @@ with, and their behaviour is hard to observe.
 
 **In scope**
 
-- Leader election, heartbeats, election timeouts and term handling as described in
-  section 5.2 of the Raft paper.
-- An in-process cluster (default 5 nodes) with a simulated network.
-- Fault injection: crash, recover, disconnect and reconnect a link, isolate and
-  reconnect a node.
-- Monitoring, statistics and SQLite storage.
+- Leader election, heartbeats, election timeouts and term handling (section 5.2
+  of the Raft paper).
+- Log replication, the commit rule and a simple state machine that applies
+  commands in order (sections 5.3 and 5.4).
+- The election extensions from Ongaro's thesis: Pre-Vote, leader stickiness,
+  CheckQuorum and leadership transfer.
+- An in-process cluster (default 5 nodes) with an asynchronous simulated network
+  on a virtual clock.
+- Fault injection: crash, recover, disconnect and reconnect a link, block one
+  direction, isolate and reconnect a node, random message loss.
+- Monitoring, statistics and SQLite storage of runs.
 
 **Out of scope**
 
-- Log replication and the state machine (sections 5.3 and 5.4 of the paper).
-- Cluster membership changes and log compaction.
-- Real network sockets: nodes run as objects in one JVM, and messages are method
-  calls through `NetworkSimulator`.
+- Cluster membership changes, non-voting learners and log compaction.
+- Linearizable reads (ReadIndex, leases) and client sessions.
+- Writing term, vote and log to disk: they survive a simulated crash in memory,
+  but not a restart of the program.
+- Real network sockets: nodes run as objects in one JVM, and messages are
+  delivered by `NetworkSimulator` on the virtual clock.
 
 ## 1.5 Users
 
@@ -80,5 +87,7 @@ with, and their behaviour is hard to observe.
 | A leader is elected from a healthy cluster | `ElectionManagerTest`, `RaftClusterTest` |
 | A new leader is elected automatically after the leader crashes | `RaftClusterTest.timeoutElectsANewLeaderWhenTheLeaderIsCrashed` |
 | A minority partition never elects a leader | `RaftClusterTest.minorityPartitionCannotElectALeader` |
-| Never two leaders in one term | `recordLeader` check, DB primary key, regression test in `RaftClusterTest` |
+| Never two leaders in one term | `ElectionManager` safety auditor, DB primary key, regression test in `RaftClusterTest` |
+| Committed commands are applied in the same order on every node | `ReplicationTest`, state machine check in `ElectionManager` |
+| Partial partitions do not cause leader churn | `ElectionScenarioTest` (scenarios A and B, Cloudflare triangle) |
 | Every run can be retrieved from the database | `SimulationRepositoryTest` |

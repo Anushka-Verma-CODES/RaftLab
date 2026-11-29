@@ -45,5 +45,23 @@ public enum SimulationEventType {
     LINK_RECONNECTED,
 
     /** A message could not be delivered (failed node or cut link). */
-    MESSAGE_BLOCKED
+    MESSAGE_BLOCKED,
+
+    /** A node started a Pre-Vote round (its term does not change yet). */
+    PRE_VOTE_STARTED,
+
+    /** A Pre-Vote round did not reach a majority. */
+    PRE_VOTE_FAILED,
+
+    /** A node refused a vote or pre-vote; the description gives the reason. */
+    VOTE_REJECTED,
+
+    /** A leader stepped down (newer term seen or quorum lost). */
+    LEADER_STEPPED_DOWN,
+
+    /** A leadership transfer finished or was aborted. */
+    LEADERSHIP_TRANSFER,
+
+    /** The leader committed a log entry. */
+    ENTRY_COMMITTED
 }
